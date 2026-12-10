@@ -306,7 +306,7 @@ class SettingsActivity(private val act: SettingsWindowActivity) {
     }
 
     private fun onScanFolderPicked(uri: Uri) {
-        val dir = runCatching { AllFiles.resolveDir(uri) }.getOrNull()
+        val dir = runCatching { AllFiles.resolveDir(act, uri) }.getOrNull()
         if (dir == null) {
             toast(getString(R.string.scan_folders_not_disk))
             return
@@ -3127,7 +3127,7 @@ class SettingsActivity(private val act: SettingsWindowActivity) {
     }
 
     private fun onBackupDirPicked(tree: Uri) {
-        if (!persistFolder(tree, write = true) && AllFiles.resolveDir(tree) == null) {
+        if (!persistFolder(tree, write = true) && AllFiles.resolveDir(act, tree) == null) {
             toast(getString(R.string.settings_folder_grant_error))
             return
         }
@@ -3245,7 +3245,7 @@ class SettingsActivity(private val act: SettingsWindowActivity) {
      *  окне Google; у нас остаётся только имя аккаунта, а токен берётся молча и
      *  нигде не хранится. Там, где сервисов Google нет, так и говорим. */
     private fun googleAction() {
-        if (!GoogleDrive.available()) {
+        if (!GoogleDrive.available(act)) {
             toast(getString(R.string.google_no_play))
             return
         }
@@ -3570,7 +3570,7 @@ class SettingsActivity(private val act: SettingsWindowActivity) {
         val ctx = act.applicationContext
         Thread {
             val saf = BackupStore.probeFolder(ctx, tree)
-            val realDir = if (saf) null else AllFiles.resolveDir(tree)
+            val realDir = if (saf) null else AllFiles.resolveDir(act, tree)
             val canUseReal = realDir != null && AllFiles.granted(ctx)
             val writable = saf || (canUseReal && AllFiles.probeViaRealPath(ctx, tree))
             runOnUiThread {
