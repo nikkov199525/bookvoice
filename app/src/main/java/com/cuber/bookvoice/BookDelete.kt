@@ -32,7 +32,7 @@ internal object BookDelete {
     private fun prefs(c: Context) = c.getSharedPreferences("reader", Context.MODE_PRIVATE)
 
     /** Папка книг, сопоставленная с реальным каталогом на диске. */
-    class TreePaths(val dir: File, val treeDocId: String)
+    class TreePaths(val dir: File, val treeDocId: String, val authority: String)
 
     /** Чем кончилось удаление: [removed] — запись ушла с полки, [fileGone] — файла
      *  на диске больше нет, [fileWasMissing] — файла НЕ БЫЛО УЖЕ ДО удаления
@@ -109,7 +109,7 @@ internal object BookDelete {
         // книг так рассудить нельзя — там бывает копия в памяти приложения, до
         // которой проводником не добраться: запись убираем, как раньше.
         if (withFiles && !deleted && !fileWasMissing &&
-            (insideBooks(path, tp) || insideTree(rec.uri, treeDocId(context)))
+            (insideBooks(path, tp) || insideBookTree(context, rec.uri))
         ) {
             // Строка в журнал, чтобы по следующему разбору сразу было видно, ЧТО
             // мы решили про файл (жалоба Сержа 19.11.2026: «всё равно не
@@ -224,19 +224,10 @@ internal object BookDelete {
      *  Без этой проверки на телефоне без полного доступа к файлам файл не
      *  стирался, а запись всё равно снималась — и скан возвращал книгу на полку,
      *  как будто удаление не сработало. */
-    private fun insideTree(uriStr: String?, treeDocId: String?): Boolean {
-        if (uriStr == null || treeDocId == null) return false
-        val u = runCatching { uriStr.toUri() }.getOrNull() ?: return false
-        if (u.scheme != "content") return false
-        val doc = runCatching { DocumentsContract.getDocumentId(u) }.getOrNull() ?: return false
-        return doc == treeDocId || doc.startsWith("$treeDocId/")
-    }
-
-    /** Номер дерева выбранной папки книг — без требования полного доступа. */
-    fun treeDocId(context: Context): String? {
-        val treeStr = prefs(context).getString(LibraryActivity.KEY_TREE, null) ?: return null
-        val tree = runCatching { treeStr.toUri() }.getOrNull() ?: return null
-        return runCatching { DocumentsContract.getTreeDocumentId(tree) }.getOrNull()
+    private fun insideBookTree(context: Context, uriStr: String?): Boolean {
+        val uri = uriStr?.toUri()?.takeIf { it.scheme == "content" } ?: return false
+        val tree = prefs(context).getString(LibraryActivity.KEY_TREE, null)?.toUri() ?: return false
+        return LibraryImport.throughTree(uri, tree) != null
     }
 
     /** Спрятать uri от авто-скана папки: запись удалена или склеена, но сам
@@ -461,7 +452,7 @@ internal object BookDelete {
         val dir = AllFiles.resolveDir(context, tree) ?: return null
         val docId = runCatching { DocumentsContract.getTreeDocumentId(tree) }.getOrNull()
             ?: return null
-        return TreePaths(dir, docId)
+        return TreePaths(dir, docId, tree.authority ?: return null)
     }
 
     /** Реальный путь файла на диске по uri записи, если файл лежит в выбранной
@@ -474,12 +465,13 @@ internal object BookDelete {
             when (uri.scheme) {
                 "file" -> uri.path?.let { File(it).canonicalPath }
                 "content" -> {
+                    if (uri.authority != tp.authority) return null
                     val doc = DocumentsContract.getDocumentId(uri) ?: return null
-                    val prefix = tp.treeDocId + "/"
+                    val prefix = if (tp.treeDocId.endsWith(':')) tp.treeDocId else tp.treeDocId + "/"
                     if (!doc.startsWith(prefix)) return null
-                    var rel = doc.substring(prefix.length)
-                    if (rel.contains("%")) rel = Uri.decode(rel)
-                    File(tp.dir, rel).canonicalPath
+                    val rel = doc.substring(prefix.length)
+                    val root = tp.dir.canonicalPath
+                    File(tp.dir, rel).canonicalPath.takeIf { it.startsWith(root + File.separator) }
                 }
                 else -> null
             }

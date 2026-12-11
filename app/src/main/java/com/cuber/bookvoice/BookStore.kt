@@ -1,8 +1,8 @@
 package com.cuber.bookvoice
 
 import android.content.Context
-import android.net.Uri
 import android.provider.OpenableColumns
+import androidx.core.net.toUri
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -138,19 +138,34 @@ data class BookRecord(
  */
 object BookStore {
 
-    @Volatile
-    private var cache: List<BookRecord>? = null
+    private class Snapshot(val file: File, val books: List<BookRecord>, val writable: Boolean = true) {
+        val byUri = books.associateBy { it.uri }
+    }
 
-    fun all(context: Context): List<BookRecord> {
-        cache?.let { return it }
-        val f = file(context)
-        val loaded = if (f.exists()) {
-            runCatching {
-                val arr = JSONArray(f.readText())
-                (0 until arr.length()).map { BookRecord.fromJson(arr.getJSONObject(it)) }
-            }.getOrElse { emptyList() }
-        } else {
-            emptyList()
+    @Volatile
+    private var cache: Snapshot? = null
+
+    private val titleWhitespace = Regex("\\s+")
+    private val copySuffix = Regex("\\s*\\(\\d+\\)(?=\\.[^.]+$)")
+
+    fun all(context: Context): List<BookRecord> = snapshot(context).books
+
+    private fun snapshot(context: Context): Snapshot {
+        val path = file(context)
+        cache?.takeIf { it.file == path }?.let { return it }
+        return synchronized(this) {
+            cache?.takeIf { it.file == path } ?: load(context, path).also { cache = it }
+        }
+    }
+
+    private fun load(context: Context, f: File): Snapshot {
+        if (!f.exists()) return Snapshot(f, emptyList())
+        val loaded = try {
+            val arr = JSONArray(f.readText())
+            (0 until arr.length()).map { BookRecord.fromJson(arr.getJSONObject(it)) }
+        } catch (e: Exception) {
+            Diag.log(context, "lib", "реестр книг не прочитан: ${e.message}")
+            return Snapshot(f, emptyList(), writable = false)
         }
         // 09.10.2026: чиним мусорные названия из метаданных, оставшиеся от старых
         // версий. Записи реестра живут своей жизнью: новый разбор такой мусор уже
@@ -174,14 +189,13 @@ object BookStore {
                 "мусорных названий из метаданных убрано: $healed " +
                     "(например «${sample.orEmpty().take(40)}») — на полке будет имя файла",
             )
-            save(context, list)
+            writeRegistry(context, f, list)
         }
-        cache = list
-        return list
+        return Snapshot(f, list)
     }
 
     fun byUri(context: Context, uri: String): BookRecord? =
-        all(context).firstOrNull { it.uri == uri }
+        snapshot(context).byUri[uri]
 
     /** Последние открывавшиеся книги (долгое нажатие «Продолжить»): с записью
      *  времени чтения, кроме [excludeUri] (её открывает обычный тап кнопки), по
@@ -424,28 +438,58 @@ object BookStore {
         save(context, list)
     }
 
+    /** Результаты сканирования могут прийти после открытия той же книги. */
     @Synchronized
+    fun addNew(context: Context, records: List<BookRecord>): Int {
+        if (records.isEmpty()) return 0
+        val current = snapshot(context)
+        val added = records.distinctBy { it.uri }.filterNot { it.uri in current.byUri }
+        return if (added.isNotEmpty() && save(context, current.books + added)) added.size else 0
+    }
+
+    @Synchronized
+    fun updateIfUnchanged(context: Context, old: BookRecord, updated: BookRecord): Boolean {
+        val current = snapshot(context)
+        if (current.byUri[old.uri] != old) return false
+        return save(context, current.books.map { if (it.uri == old.uri) updated else it })
+    }
+
+    /** Пакетное обновление поверх актуальной полки с одной записью на диск. */
+    @Synchronized
+    internal fun updateRecords(
+        context: Context, update: (List<BookRecord>) -> List<BookRecord>,
+    ): Boolean {
+        val current = snapshot(context)
+        if (!current.writable) return false
+        val books = update(current.books)
+        return books == current.books || save(context, books)
+    }
+
     fun remove(context: Context, uri: String) {
         removeAll(context, listOf(uri))
     }
 
-    /** Снять с полки сразу несколько адресов (06.12.2026, из правки участника):
-     *  книга и её близнецы уходят ОДНИМ сохранением полки, а не по одному —
-     *  иначе между снятиями файл полки успевал побывать промежуточным.
-     *  Возвращает снятые записи: вызывающему нужны их адреса, чтобы убрать кэш
-     *  разбора и спрятать файлы от скана. */
-    @Synchronized
     fun removeAll(context: Context, uris: Collection<String>): List<BookRecord> {
-        if (uris.isEmpty()) return emptyList()
-        val set = uris.toHashSet()
-        val current = all(context)
-        val gone = current.filter { it.uri in set }
-        if (gone.isEmpty()) return emptyList()
+        val targets = uris.toHashSet()
+        return removeMatching(context) { it.uri in targets }.orEmpty()
+    }
+
+    @Synchronized
+    internal fun removeMatching(context: Context, shouldRemove: (BookRecord) -> Boolean): List<BookRecord>? {
         // Книга уходит с полки — её книжные правила в словаре уходят вместе с ней
         // (28.09.2026, просьба Сержа: «чтобы это уходило вместе с книгой удаляемой»).
-        gone.forEach { runCatching { Dict.forgetBook(context, it.name) } }
-        save(context, current.filterNot { it.uri in set })
-        return gone
+        val current = snapshot(context)
+        if (!current.writable) return null
+        val (removed, retained) = current.books.partition(shouldRemove)
+        if (removed.isEmpty()) return emptyList()
+        if (!save(context, retained)) return null
+        val retainedNames = retained.mapTo(HashSet()) { it.name }
+        for (record in removed.distinctBy { it.name }) {
+            if (record.name !in retainedNames) {
+                runCatching { Dict.forgetBook(context, record.name) }
+            }
+        }
+        return removed
     }
 
     /** Переписать адрес записи, оставив книгу на полке как была (30.09.2026).
@@ -454,12 +498,15 @@ object BookStore {
      *  месте. Отдельный метод, а не remove + upsert: правила словаря за книгой
      *  забывать нельзя — книга-то никуда не ушла. */
     @Synchronized
-    fun changeUri(context: Context, fromUri: String, rec: BookRecord) {
-        val list = all(context)
+    fun changeUri(context: Context, fromUri: String, rec: BookRecord): Boolean {
+        val current = snapshot(context)
+        val previous = current.byUri[fromUri] ?: return false
+        if (fromUri != rec.uri && rec.uri in current.byUri) return false
+        val list = current.books
             .filterNot { it.uri == fromUri || it.uri == rec.uri }
             .toMutableList()
-        list.add(rec)
-        save(context, list)
+        list.add(previous.copy(uri = rec.uri, name = rec.name))
+        return save(context, list)
     }
 
     /** Склейка дублей скачанных книг (msg1333/1336). Записи с одинаковым
@@ -487,7 +534,7 @@ object BookStore {
         }
         if (removed.isNotEmpty()) {
             val drop = removed.toSet()
-            save(context, list.filterNot { it.uri in drop })
+            if (!save(context, list.filterNot { it.uri in drop })) return list to emptyList()
         }
         return all(context) to removed
     }
@@ -529,21 +576,21 @@ object BookStore {
         }
         if (removed.isNotEmpty()) {
             val drop = removed.toSet()
-            save(context, list.filterNot { it.uri in drop })
+            if (!save(context, list.filterNot { it.uri in drop })) return list to emptyList()
         }
         return all(context) to removed
     }
 
     /** Ключ сравнения названий: регистр и лишние пробелы не в счёт. */
     private fun normTitle(s: String): String =
-        s.trim().lowercase(java.util.Locale.ROOT).replace(Regex("\\s+"), " ")
+        s.trim().lowercase(java.util.Locale.ROOT).replace(titleWhitespace, " ")
 
     /** Имя файла без добавки-копии « (1)», « (2)» перед расширением. По нему
      *  отличаем настоящую копию от ДРУГОЙ книги с тем же названием (вторые части
      *  учебников называются одинаково, а файлы у них разные). */
     private fun copyBase(name: String): String {
         val n = name.trim().lowercase(java.util.Locale.ROOT)
-        return n.replace(Regex("\\s*\\(\\d+\\)(?=\\.[^.]+$)"), "")
+        return n.replace(copySuffix, "")
     }
 
     /** Какая из двух записей-дублей одной книги ценнее для сохранения.
@@ -580,11 +627,26 @@ object BookStore {
             r.chapter.coerceIn(0, 999_999) * 1_000L +
             r.sentence.coerceIn(0, 999)
 
-    private fun save(context: Context, list: List<BookRecord>) {
-        cache = list
-        val arr = JSONArray()
-        list.forEach { arr.put(it.toJson()) }
-        runCatching { file(context).writeText(arr.toString()) }
+    private fun save(context: Context, list: List<BookRecord>): Boolean {
+        val current = snapshot(context)
+        if (!current.writable || !writeRegistry(context, current.file, list)) return false
+        cache = Snapshot(current.file, list)
+        return true
+    }
+
+    private fun writeRegistry(context: Context, path: File, list: List<BookRecord>): Boolean = try {
+        path.writeAtomically { out ->
+            out.write("[")
+            list.forEachIndexed { i, record ->
+                if (i != 0) out.write(",")
+                out.write(record.toJson().toString())
+            }
+            out.write("]")
+        }
+        true
+    } catch (e: Exception) {
+        Diag.log(context, "lib", "реестр книг не сохранён: ${e.message}")
+        false
     }
 
     private fun file(context: Context): File = File(context.filesDir, "library.json")

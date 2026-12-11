@@ -2,7 +2,6 @@ package com.cuber.bookvoice
 
 import android.content.ContentValues
 import android.content.Intent
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
@@ -410,7 +409,10 @@ class QuotesActivity : AppCompatActivity() {
     }
 
     private fun removeQuote(q: Quote) {
-        QuoteStore.remove(this, q.id)
+        if (!QuoteStore.remove(this, q.id)) {
+            toast(getString(R.string.quotes_write_fail))
+            return
+        }
         quotes = QuoteStore.all(this)
         if (selectedIds.contains(q.id)) selectedIds.remove(q.id)
         // Убрали открытую на просмотр цитату — вернуться к списку.

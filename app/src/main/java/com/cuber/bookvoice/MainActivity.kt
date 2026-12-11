@@ -52,8 +52,6 @@ import androidx.recyclerview.widget.RecyclerView
 import com.cuber.bookvoice.databinding.ActivityMainBinding
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
-import org.json.JSONArray
-import org.json.JSONObject
 import java.io.File
 import java.util.Locale
 import java.util.UUID
@@ -4237,39 +4235,8 @@ class MainActivity : AppCompatActivity(), ReaderEngine.Host {
 
     // ---------------- Закладки ----------------
 
-    private data class Bm(val chapter: Int, val sentence: Int, val label: String)
-
-    /** Храним закладки отдельно для каждой книги (по её uri), JSON-списком. */
-    private fun bookmarksKey(): String {
-        val u = currentUri ?: return ""
-        return "bookmarks_" + u
-    }
-
-    private fun loadBookmarks(): MutableList<Bm> {
-        val key = bookmarksKey()
-        if (key.isEmpty()) return mutableListOf()
-        val raw = prefs.getString(key, null) ?: return mutableListOf()
-        return try {
-            val arr = JSONArray(raw)
-            (0 until arr.length()).mapNotNull { i ->
-                val o = arr.getJSONObject(i)
-                Bm(o.getInt("ch"), o.getInt("s"), o.getString("t"))
-            }.toMutableList()
-        } catch (_: Exception) {
-            mutableListOf()
-        }
-    }
-
-    private fun saveBookmarks(list: List<Bm>) {
-        val key = bookmarksKey()
-        if (key.isEmpty()) return
-        val arr = JSONArray()
-        for (b in list) arr.put(JSONObject().put("ch", b.chapter).put("s", b.sentence).put("t", b.label))
-        prefs.edit { putString(key, arr.toString()) }
-    }
-
-    private fun findBookmark(list: List<Bm>, ch: Int, s: Int): Bm? =
-        list.firstOrNull { it.chapter == ch && it.sentence == s }
+    private fun loadBookmarks(): List<Bookmark> =
+        currentUri?.let { BookmarkStore.read(this, it) }.orEmpty()
 
     private fun currentSentenceText(): String {
         val bk = book ?: return ""
@@ -4299,16 +4266,20 @@ class MainActivity : AppCompatActivity(), ReaderEngine.Host {
      *  не создаём, только подсказка (удаление — в списке закладок). */
     private fun onBookmarkLongClick() {
         val bk = book ?: return
+        val uri = currentUri ?: return
         val cur = bk.chapters.getOrNull(chapterIdx)?.sentences ?: return
         if (cur.isEmpty()) return
         val s = sentenceIdx.coerceIn(0, cur.lastIndex)
-        val list = loadBookmarks()
-        if (findBookmark(list, chapterIdx, s) != null) {
+        val mark = Bookmark(chapterIdx, s, defaultBookmarkLabel())
+        var created = false
+        BookmarkStore.update(this, uri) { current ->
+            created = current.none { it.place == mark.place }
+            if (created) current + mark else current
+        }
+        if (!created) {
             toast(getString(R.string.bm_existing_title))
             return
         }
-        list.add(Bm(chapterIdx, s, defaultBookmarkLabel()))
-        saveBookmarks(list)
         toast(getString(R.string.bm_created))
         Vibra.confirm(this)
     }
@@ -4317,8 +4288,9 @@ class MainActivity : AppCompatActivity(), ReaderEngine.Host {
      *  включено в настройках, авто-старт чтения оттуда), справа — «Убрать».
      *  Долгое нажатие на строку — действия с закладкой (#103): поделиться или
      *  переименовать. */
-    private fun showBookmarksList(initial: List<Bm>) {
-        val list = initial.toMutableList()
+    private fun showBookmarksList(initial: List<Bookmark>) {
+        val uri = currentUri ?: return
+        var list = initial
         if (list.isEmpty()) {
             toast(getString(R.string.bm_none))
             return
@@ -4331,7 +4303,7 @@ class MainActivity : AppCompatActivity(), ReaderEngine.Host {
         scroll.addView(content)
         var dialog: androidx.appcompat.app.AlertDialog? = null
 
-        fun jump(bm: Bm) {
+        fun jump(bm: Bookmark) {
             pushPlace() // #101: переход по закладке — явный переход
             goTo(bm.chapter, bm.sentence)
             announcePosition()
@@ -4346,12 +4318,12 @@ class MainActivity : AppCompatActivity(), ReaderEngine.Host {
         // Долгое нажатие на строку открывает «Действия с закладкой» (#103).
         // Объявлено хелдером до rebuild, сама функция — ниже (чтобы не было
         // перекрёстных ссылок на необъявленные локальные функции).
-        var rowActions: (Bm) -> Unit = {}
+        var rowActions: (Bookmark) -> Unit = {}
         // 0.4.83 (msg7003): те же два действия — в меню TalkBack, пункт «Действия», чтобы
         // они достались и тому, кто не может удержать палец. Объявлены так же,
         // хелдерами: функции share/rename стоят ниже rebuild.
-        var shareAction: (Bm) -> Unit = {}
-        var renameAction: (Bm) -> Unit = {}
+        var shareAction: (Bookmark) -> Unit = {}
+        var renameAction: (Bookmark) -> Unit = {}
 
         fun rebuild() {
             content.removeAllViews()
@@ -4391,8 +4363,9 @@ class MainActivity : AppCompatActivity(), ReaderEngine.Host {
                     isClickable = true
                     isFocusable = true
                     setOnClickListener {
-                        list.removeAll { it.chapter == bm.chapter && it.sentence == bm.sentence }
-                        saveBookmarks(list)
+                        list = BookmarkStore.update(this@MainActivity, uri) { current ->
+                            current.filterNot { it.place == bm.place }
+                        }
                         toast(getString(R.string.bm_removed))
                         Vibra.confirm(this@MainActivity)
                         if (list.isEmpty()) dialog?.dismiss()
@@ -4404,7 +4377,7 @@ class MainActivity : AppCompatActivity(), ReaderEngine.Host {
             }
         }
 
-        fun rename(bm: Bm) {
+        fun rename(bm: Bookmark) {
             val field = EditText(this).apply {
                 setText(bm.label)
                 setSelection(bm.label.length)
@@ -4415,10 +4388,10 @@ class MainActivity : AppCompatActivity(), ReaderEngine.Host {
                 .setPositiveButton(R.string.bm_save) { _, _ ->
                     val name = field.text?.toString()?.trim().orEmpty()
                     if (name.isEmpty()) return@setPositiveButton
-                    val i = list.indexOfFirst { it.chapter == bm.chapter && it.sentence == bm.sentence }
-                    if (i < 0) return@setPositiveButton
-                    list[i] = list[i].copy(label = name)
-                    saveBookmarks(list)
+                    list = BookmarkStore.update(this, uri) { current ->
+                        current.map { if (it.place == bm.place) it.copy(label = name) else it }
+                    }
+                    if (list.none { it.place == bm.place }) return@setPositiveButton
                     toast(getString(R.string.bm_updated))
                     rebuild()
                 }
@@ -4426,7 +4399,7 @@ class MainActivity : AppCompatActivity(), ReaderEngine.Host {
                 .show()
         }
 
-        fun share(bm: Bm) {
+        fun share(bm: Bookmark) {
             val bk = book
             val t = sentenceTextAt(bm.chapter, bm.sentence)
             val bookName = listOfNotNull(
@@ -4438,7 +4411,7 @@ class MainActivity : AppCompatActivity(), ReaderEngine.Host {
             shareText(sb.toString())
         }
 
-        fun actions(bm: Bm) {
+        fun actions(bm: Bookmark) {
             MaterialAlertDialogBuilder(this)
                 .setTitle(R.string.bm_actions_title)
                 .setItems(arrayOf(getString(R.string.bm_share), getString(R.string.bm_edit))) { _, which ->
@@ -5391,7 +5364,7 @@ class MainActivity : AppCompatActivity(), ReaderEngine.Host {
     private fun addSelectionToQuotes(start: Place, text: String) {
         val bk = book ?: return
         val u = currentUri ?: return
-        QuoteStore.upsert(this, Quote(
+        val saved = QuoteStore.upsert(this, Quote(
             id = UUID.randomUUID().toString(),
             uri = u,
             bookTitle = docDisplayTitle() ?: getString(R.string.app_name),
@@ -5401,6 +5374,10 @@ class MainActivity : AppCompatActivity(), ReaderEngine.Host {
             text = text.trim(),
             addedAt = System.currentTimeMillis(),
         ))
+        if (!saved) {
+            toast(getString(R.string.quotes_write_fail))
+            return
+        }
         toast(getString(R.string.sel_quote_saved))
         Vibra.confirm(this)
     }
