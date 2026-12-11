@@ -78,6 +78,7 @@ class SleepTimerSettingsActivity : RowsActivity() {
     override fun disposeSection() {
         // Окно закрылось — проверки больше никуда не докладывают.
         ReaderEngine.sleepTestListener = null
+        stopRunningTest()
     }
 
     override fun resumeSection(arrival: Boolean) {
@@ -104,12 +105,6 @@ class SleepTimerSettingsActivity : RowsActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        // Проверку не бросаем «висеть»: ушли из окна — она больше не нужна.
-        stopRunningTest()
-        // Слушателя снимаем и здесь: [disposeSection] зовётся только при
-        // isFinishing, а при смене конфигурации движок держал бы ссылку на
-        // погибшее окно.
-        ReaderEngine.sleepTestListener = null
         if (isFinishing) LibraryActivity.suppressNextAutoOpen = true
     }
 
