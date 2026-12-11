@@ -31,6 +31,9 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.ActivityResult
 import androidx.appcompat.app.AlertDialog
+import androidx.core.content.edit
+import androidx.core.net.toUri
+import androidx.core.view.isVisible
 import com.cuber.bookvoice.databinding.ActivityCatalogBinding
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import java.io.File
@@ -697,7 +700,7 @@ class CatalogActivity(private val act: SectionActivity) {
          *  загрузку — человек уже нажал «Скачать». */
         override fun onNeedLogin(url: String) {
             if (act.isFinishing || act.isDestroyed) return
-            askLogin(url, wrong = OpdsAuth.hasFor(act, url)) { retryLastDownload() }
+            askLogin(url, wrong = OpdsAuth.hasFor(act, url), onDone = { retryLastDownload() })
         }
 
         override fun onFailed(e: Throwable?) {
@@ -900,10 +903,7 @@ class CatalogActivity(private val act: SectionActivity) {
         }, 350)
     }
 
-    /** Меню долгого нажатия на каталог в списке (#53): открыть, изменить,
-     *  проверить, передвинуть, удалить. «Выше/ниже» показываем, только если
-     *  каталог можно сдвинуть в эту сторону. «Войти/Выйти» (#20) — только там,
-     *  где вход есть или где библиотека сама его попросила. */
+    /** Меню каталога: открытие, настройка входа, проверка и порядок в списке. */
     private fun showSourceMenu(s: OpdsPrefs.Source) {
         val sources = OpdsPrefs.sources(act)
         val idx = sources.indexOfFirst { it.url == s.url }
@@ -978,7 +978,7 @@ class CatalogActivity(private val act: SectionActivity) {
         // логин пустой, «отменой» это не считаем.
         var handled = false
         val host = OpdsPrefs.hostOf(url)
-        OpdsAuth.noteAsked(act, url)
+        val origin = OpdsAuth.origin(url)?.removeSuffix("/") ?: host
         val user = EditText(act).apply {
             hint = getString(R.string.catalog_login_user)
             inputType = InputType.TYPE_CLASS_TEXT
@@ -1011,7 +1011,7 @@ class CatalogActivity(private val act: SectionActivity) {
             addView(show)
         }
         val builder = MaterialAlertDialogBuilder(act)
-            .setTitle(getString(R.string.catalog_login_title, host))
+            .setTitle(getString(R.string.catalog_login_title, origin))
             .setView(box)
             .setPositiveButton(R.string.catalog_login_ok) { _, _ ->
                 handled = true
@@ -1021,7 +1021,7 @@ class CatalogActivity(private val act: SectionActivity) {
                     return@setPositiveButton
                 }
                 val p = pass.text?.toString().orEmpty()
-                OpdsAuth.save(act, host, u, p)
+                OpdsAuth.save(act, url, u, p)
                 // Ни логин, ни тем более пароль в лог не пишем (#20): журнал
                 // уходит тестерам, там хватает хоста.
                 Diag.log(act, "opds", "вход сохранён для $host")
@@ -1031,10 +1031,7 @@ class CatalogActivity(private val act: SectionActivity) {
             .setNegativeButton(R.string.dialog_cancel, null)
         val msg = ArrayList<String>()
         if (wrong) msg.add(getString(R.string.catalog_login_wrong))
-        val insecure = OpdsPrefs.sources(act).any { src ->
-            src.url.startsWith("http://") &&
-                OpdsPrefs.hostOf(src.url).equals(host, ignoreCase = true)
-        }
+        val insecure = url.startsWith("http://", ignoreCase = true)
         if (insecure) msg.add(getString(R.string.catalog_login_insecure))
         if (msg.isNotEmpty()) builder.setMessage(msg.joinToString("\n\n"))
         val dlg = builder.create()
@@ -1045,9 +1042,9 @@ class CatalogActivity(private val act: SectionActivity) {
     /** Выход из библиотеки: забываем логин и пароль ТОЛЬКО этой библиотеки
      *  (06.12.2026): входы других каталогов остаются. */
     private fun logoutSource(s: OpdsPrefs.Source) {
-        val host = OpdsPrefs.hostOf(s.url)
-        OpdsAuth.clear(act, host)
-        Diag.log(act, "opds", "вход забыт: $host")
+        OpdsAuth.clear(act, s.url)
+        sessions.clear()
+        Diag.log(act, "opds", "вход забыт: ${OpdsPrefs.hostOf(s.url)}")
         toast(getString(R.string.catalog_logout_done))
         renderTop()
     }
@@ -1074,10 +1071,8 @@ class CatalogActivity(private val act: SectionActivity) {
             .setTitle(R.string.catalog_edit)
             .setView(box)
             .setPositiveButton(R.string.catalog_edit_ok) { _, _ ->
-                var u = url.text?.toString()?.trim().orEmpty()
-                if (u.isEmpty()) return@setPositiveButton
-                if (!u.startsWith("http://") && !u.startsWith("https://")) u = "https://$u"
-                if (u == "https://" || !u.contains(".") || u.startsWith("https://.")) {
+                val u = OpdsPrefs.catalogUrl(url.text?.toString().orEmpty())
+                if (u == null) {
                     toast(getString(R.string.catalog_bad_url))
                     return@setPositiveButton
                 }
@@ -1201,8 +1196,7 @@ class CatalogActivity(private val act: SectionActivity) {
         Diag.log(act, "opds", "открываю ленту: ${s.url}")
         Thread {
             val r = runCatching {
-                val f = OpdsNet.get(act, s.url, acceptFeed)
-                OpdsParser.parse(f.finalUrl, f.bytes)
+                OpdsNet.feed(act, s.url, acceptFeed)
             }
             runOnUiThread {
                 s.loadingFirst = false
@@ -1311,7 +1305,8 @@ class CatalogActivity(private val act: SectionActivity) {
             for (b in books) addBookRow(b)
         }
         if (folders.isEmpty() && books.isEmpty()) {
-            hint(getString(R.string.catalog_empty_feed))
+            val message = if (s.searchTemplate == null) R.string.catalog_empty_feed else R.string.catalog_search_only
+            hint(getString(message))
         }
         maybeAnnounceBookHint(s)
         applyEnabled()
@@ -1546,8 +1541,7 @@ class CatalogActivity(private val act: SectionActivity) {
         }
         Thread {
             val r = runCatching {
-                val f = OpdsNet.get(act, url, acceptFeed)
-                OpdsParser.parse(f.finalUrl, f.bytes)
+                OpdsNet.feed(act, url, acceptFeed)
             }
             runOnUiThread {
                 s.loadingMore = false
@@ -1581,7 +1575,7 @@ class CatalogActivity(private val act: SectionActivity) {
                     // ту же страницу, строку «повторить» не показываем.
                     if (e is OpdsNeedLogin) {
                         Diag.log(act, "opds", "страница просит вход: $url")
-                        askLogin(e.url, wrong = OpdsAuth.hasFor(act, e.url)) { loadNext(s) }
+                        askLogin(e.url, wrong = OpdsAuth.hasFor(act, e.url), onDone = { loadNext(s) })
                         return@onFailure
                     }
                     // 0.4.83 (msg7001): в строку «повторить» идёт короткая причина
@@ -2167,7 +2161,7 @@ class CatalogActivity(private val act: SectionActivity) {
         // в историю поиска — по ней поле потом подсказывает.
         SearchHistory.remember(act, SearchHistory.CATALOG, q)
         closeSearchPanel()
-        val url = template.replace("{searchTerms}", URLEncoder.encode(q, "UTF-8"))
+        val url = template.replace("{searchTerms}", URLEncoder.encode(q, "UTF-8").replace("+", "%20"))
         stashScroll()
         nav.add(Nv.Feed(url, getString(R.string.catalog_search) + ": " + q))
         renderTop()
@@ -2418,12 +2412,8 @@ class CatalogActivity(private val act: SectionActivity) {
             .setTitle(R.string.catalog_url_dialog)
             .setView(box)
             .setPositiveButton(R.string.catalog_add_ok) { _, _ ->
-                var url = input.text?.toString()?.trim().orEmpty()
-                if (url.isEmpty()) return@setPositiveButton
-                if (!url.startsWith("http://") && !url.startsWith("https://")) {
-                    url = "https://$url"
-                }
-                if (url == "https://" || !url.contains(".") || url.startsWith("https://.")) {
+                val url = OpdsPrefs.catalogUrl(input.text?.toString().orEmpty())
+                if (url == null) {
                     toast(getString(R.string.catalog_bad_url))
                     return@setPositiveButton
                 }

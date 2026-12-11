@@ -2,6 +2,7 @@ package com.cuber.bookvoice
 
 import android.content.Context
 import android.util.Base64
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONObject
 import androidx.core.content.edit
 
@@ -64,6 +65,10 @@ object OpdsAuth {
     private fun hostKey(url: String): String =
         OpdsPrefs.hostOf(url).trim().lowercase().removePrefix("www.")
 
+    fun origin(url: String): String? = url.toHttpUrlOrNull()?.let { address ->
+        address.newBuilder().username("").password("").encodedPath("/").query(null).fragment(null).build().toString()
+    }
+
     /** Вся карта входов (с переносом старой единственной пары). */
     @Synchronized
     private fun map(c: Context): LinkedHashMap<String, Entry> {
@@ -117,30 +122,50 @@ object OpdsAuth {
 
     /** Вход сохранён именно для этого адреса? */
     fun hasFor(c: Context, url: String): Boolean {
-        val host = hostKey(url)
-        return host.isNotBlank() && map(c).containsKey(host)
+        val key = origin(url) ?: return false
+        val entries = map(c)
+        return key in entries || hostKey(url) in entries
     }
 
     /** Сохранённый логин для адреса (пусто — входа нет). Пароль наружу не отдаём. */
-    fun loginFor(c: Context, url: String): String = map(c)[hostKey(url)]?.login.orEmpty()
+    fun loginFor(c: Context, url: String): String {
+        val key = origin(url) ?: return ""
+        val entries = map(c)
+        return (entries[key] ?: entries[hostKey(url)])?.login.orEmpty()
+    }
 
     /** Сколько библиотек с сохранённым входом — для строки в настройках. */
     fun savedCount(c: Context): Int = map(c).size
 
-    fun save(c: Context, host: String, login: String, pass: String) {
-        val key = host.trim().lowercase().removePrefix("www.")
-        if (key.isBlank()) return
+    @Synchronized
+    fun save(c: Context, url: String, login: String, pass: String) {
+        val key = origin(url) ?: return
         val m = map(c)
+        m.remove(hostKey(url))
         m[key] = Entry(login, pass)
         saveMap(c, m)
     }
 
     /** Выйти из ОДНОЙ библиотеки (06.12.2026): раньше стирался единственный вход,
      *  теперь — только вход этого хоста, остальные остаются. */
-    fun clear(c: Context, host: String) {
-        val key = host.trim().lowercase().removePrefix("www.")
+    @Synchronized
+    fun clear(c: Context, url: String) {
+        val key = origin(url) ?: return
         val m = map(c)
-        if (m.remove(key) != null) saveMap(c, m)
+        val removed = m.remove(key)
+        val legacy = m.remove(hostKey(url))
+        if (removed != null || legacy != null) saveMap(c, m)
+    }
+
+    /** Привязываем прежний вход к адресу исходного запроса, до редиректов. */
+    @Synchronized
+    fun migrateForRequest(c: Context, url: String) {
+        val key = origin(url) ?: return
+        val m = map(c)
+        if (key in m) return
+        val previous = m.remove(hostKey(url)) ?: return
+        m[key] = previous
+        saveMap(c, m)
     }
 
     /** Запомнить, что хост просил вход (для пункта меню «Войти»). */
@@ -173,7 +198,8 @@ object OpdsAuth {
     /** Заголовок Authorization для адреса — или null, если входить нечем или это
      *  чужой хост (пароль уходит только тому, кому его дали). */
     fun headerFor(c: Context, url: String): String? {
-        val e = map(c)[hostKey(url)] ?: return null
+        val key = origin(url) ?: return null
+        val e = map(c)[key] ?: return null
         if (e.login.isBlank()) return null
         val raw = "${e.login}:${e.pass}"
         val b64 = Base64.encodeToString(raw.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)

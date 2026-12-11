@@ -138,17 +138,7 @@ object DownloadStore {
                 if (!AllFiles.granted(ctx)) return@runCatching null
                 val dir = AllFiles.resolveDir(ctx, tree.toUri()) ?: return@runCatching null
                 val under = if (clean != null) File(dir, clean) else dir
-                if (!under.isDirectory) under.mkdirs()
-                val f = uniqueFile(under, base, ext)
-                f.outputStream().use { payload.writeTo(it) }
-                // 06.12.2026: недописанный файл на полке — это «скачано» и
-                // «файл повреждён» в одном флаконе. Проверяем размер.
-                if (f.length() != payload.size) {
-                    Diag.log(ctx, "opds", "запись по пути короче данных: ${f.length()} из ${payload.size} байт")
-                    f.delete()
-                    return@runCatching null
-                }
-                f
+                writeLocal(dir, under, base, ext, payload)
             }.getOrNull()
             if (real != null) {
                 Diag.log(ctx, "opds", "записал реальным путём: ${real.absolutePath}")
@@ -174,15 +164,7 @@ object DownloadStore {
     ): Placed {
         val root = File(ctx.filesDir, "books")
         val dir = if (sub != null) File(root, sub) else root
-        dir.mkdirs()
-        val file = uniqueFile(dir, base, ext)
-        file.outputStream().use { payload.writeTo(it) }
-        // 06.12.2026: та же проверка, что и на внешнем пути.
-        if (file.length() != payload.size) {
-            Diag.log(ctx, "opds", "во внутренней папке записалось короче: ${file.length()} из ${payload.size} байт")
-            file.delete()
-            throw OpdsException("файл записался не полностью — попробуй ещё раз")
-        }
+        val file = writeLocal(root, dir, base, ext, payload)
         return Placed(Uri.fromFile(file).toString(), file.name, fallback = false)
     }
 
@@ -216,17 +198,19 @@ object DownloadStore {
         val doc = DocumentsContract.createDocument(
             ctx.contentResolver, parent, mimeForExt(ext), base + ext,
         ) ?: throw OpdsException("не удалось создать файл в выбранной папке")
-        val out = ctx.contentResolver.openOutputStream(doc)
-            ?: throw OpdsException("не удалось записать файл в выбранную папку")
-        out.use { payload.writeTo(it) }
-        // 06.12.2026: проверяем, что провайдер записал всё. Недописанный файл на
-        // полке выглядит как «скачано», а открывается сообщением про битый файл.
-        val written = runCatching {
-            ctx.contentResolver.openFileDescriptor(doc, "r")?.use { it.statSize }
-        }.getOrNull()
-        if (written != null && written != payload.size) {
+        try {
+            val out = ctx.contentResolver.openOutputStream(doc)
+                ?: throw OpdsException("не удалось записать файл в выбранную папку")
+            out.use { payload.writeTo(it) }
+            val written = runCatching {
+                ctx.contentResolver.openFileDescriptor(doc, "r")?.use { it.statSize }
+            }.getOrNull()
+            if (written != null && written >= 0 && written != payload.size) {
+                throw OpdsException("файл записался не полностью ($written из ${payload.size} байт)")
+            }
+        } catch (e: Exception) {
             runCatching { DocumentsContract.deleteDocument(ctx.contentResolver, doc) }
-            throw OpdsException("файл записался не полностью ($written из ${payload.size} байт)")
+            throw e
         }
         return Placed(doc.toString(), queryDisplayName(ctx, doc) ?: base + ext, fallback = false)
     }
@@ -386,12 +370,25 @@ object DownloadStore {
         else -> "application/octet-stream"
     }
 
-    private fun uniqueFile(dir: File, base: String, ext: String): File {
+    private fun writeLocal(root: File, directory: File, base: String, ext: String, payload: Payload): File {
+        val rootPath = root.canonicalPath
+        val dir = directory.canonicalFile
+        require(dir.path == rootPath || dir.path.startsWith(rootPath + File.separator))
+        if (!dir.isDirectory && !dir.mkdirs() && !dir.isDirectory) {
+            throw OpdsException("не удалось создать папку книги")
+        }
         var f = File(dir, base + ext)
         var n = 1
-        while (f.exists()) {
+        while (!f.createNewFile()) {
             f = File(dir, "$base ($n)$ext")
             n++
+        }
+        try {
+            f.outputStream().use { payload.writeTo(it) }
+            if (f.length() != payload.size) throw OpdsException("файл записался не полностью — попробуй ещё раз")
+        } catch (e: Exception) {
+            f.delete()
+            throw e
         }
         return f
     }
