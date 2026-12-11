@@ -5,8 +5,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
+import android.os.CancellationSignal
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import androidx.core.content.pm.PackageInfoCompat
@@ -26,7 +26,7 @@ import androidx.core.net.toUri
  *
  * Где показывается — решают страницы: вручную из «Настроек» (кнопка
  * «Проверить обновление») и автоматически с полки, когда книга не читается.
- * Скачанный APK кладём в filesDir — FileProvider уже отдаёт эту папку наружу
+ * Скачанный APK кладём в кэш — FileProvider отдаёт его установщику
  * (file_paths.xml), так что установщик получает наш файл через content://.
  *
  * ПРОВЕРКА ФАЙЛА (08.12.2026, взято из правки участника, pull request #1,
@@ -45,11 +45,14 @@ object Updater {
     /** GitHub API: последний релиз репозитория. tag_name = "v0.3.90" и т.п. */
     private const val API_LATEST = "https://api.github.com/repos/cuber454/bookvoice/releases/latest"
     private const val UA = "Mozilla/5.0 (Linux; Android) BookVoice-Updater"
-    private const val APK_FILE = "BookVoice-update.apk"
+    private const val UPDATE_DIR = "updates"
+    private const val APK_PREFIX = "BookVoice-update-"
+    private const val KEEP_MS = 24 * 60 * 60 * 1000L
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
+        .followSslRedirects(false)
         .build()
 
     /** Одна качалка обновления за раз (см. [downloadApk]). */
@@ -65,8 +68,8 @@ object Updater {
 
     /** "0.3.90" > "0.3.89"? Сравнение по числовым сегментам. */
     fun isNewer(a: String, b: String): Boolean {
-        val pa = a.split('.').mapNotNull { it.toIntOrNull() }
-        val pb = b.split('.').mapNotNull { it.toIntOrNull() }
+        val pa = versionParts(a) ?: return false
+        val pb = versionParts(b) ?: return false
         val n = maxOf(pa.size, pb.size)
         for (i in 0 until n) {
             val x = pa.getOrElse(i) { 0 }
@@ -76,98 +79,98 @@ object Updater {
         return false
     }
 
+    private fun versionParts(version: String): List<Int>? =
+        version.split('.').map { part ->
+            if (part.any { it !in '0'..'9' }) return null
+            part.toIntOrNull() ?: return null
+        }
+
     /** Последний релиз с APK; null — нет сети, релиза или APK в нём. */
-    fun latestRelease(): Release? = runCatching {
+    fun latestRelease(cancel: CancellationSignal? = null): Release? = runCatching {
         val req = Request.Builder()
             .url(API_LATEST)
             .header("User-Agent", UA)
             .header("Accept", "application/vnd.github+json")
             .build()
-        client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) return null
-            val body = resp.body?.string() ?: return null
-            val obj = JSONObject(body)
-            val tag = obj.optString("tag_name", "").removePrefix("v")
-            if (tag.isBlank()) return null
-            val assets = obj.optJSONArray("assets") ?: return null
-            var apk: String? = null
-            for (i in 0 until assets.length()) {
-                val a = assets.optJSONObject(i) ?: continue
-                if (a.optString("name", "").endsWith(".apk")) {
-                    apk = a.optString("browser_download_url", "")
-                    break
+        val call = client.newCall(req)
+        cancel?.setOnCancelListener { call.cancel() }
+        try {
+            call.execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val body = resp.body?.string() ?: return null
+                val obj = JSONObject(body)
+                val tag = obj.optString("tag_name", "").removePrefix("v")
+                if (versionParts(tag) == null) return null
+                val assets = obj.optJSONArray("assets") ?: return null
+                for (i in 0 until assets.length()) {
+                    val asset = assets.optJSONObject(i) ?: continue
+                    val name = asset.optString("name")
+                    val url = asset.optString("browser_download_url")
+                    if (name.endsWith(".apk", ignoreCase = true) && url.toUri().scheme == "https") {
+                        return Release(tag, url)
+                    }
                 }
+                null
             }
-            // 08.12.2026 (из правки участника): адрес APK обязан быть https —
-            // GitHub отдаёт ассеты только так, иной адрес значит подмену.
-            val url = apk?.takeIf { it.isNotBlank() && it.toUri().scheme == "https" }
-                ?: return null
-            Release(tag, url)
+        } finally {
+            cancel?.setOnCancelListener(null)
         }
     }.getOrNull()
 
-    /** Скачивает APK во временный файл, ПРОВЕРЯЕТ его (пакет, код версии,
-     *  подпись — см. шапку) и только тогда перекладывает в filesDir/[APK_FILE].
-     *  Прогресс — (готово, всего) байтов, всего может быть -1 (сервер размера
-     *  не прислал). Возвращает проверенный файл или null; негодный файл
-     *  стирается, в журнал идёт причина. */
-    fun downloadApk(c: Context, url: String, onProgress: (done: Long, total: Long) -> Unit): File? {
-        // Две качалки одного файла разом портят staging — вторая просто уходит.
-        if (!downloading.compareAndSet(false, true)) {
-            Diag.log(c, "update", "качание обновления уже идёт — повторный старт отброшен")
-            return null
-        }
+    /** Возвращает полностью полученный APK с подходящими пакетом, версией и подписью. */
+    fun downloadApk(
+        c: Context, url: String, cancel: CancellationSignal, onProgress: (done: Long, total: Long) -> Unit,
+    ): File? {
+        if (url.toUri().scheme != "https") return null
+        if (!downloading.compareAndSet(false, true)) return null
         var staging: File? = null
-        return try {
-            if (url.toUri().scheme != "https") {
-                // 08.12.2026 (из правки участника): GitHub отдаёт релизы только по
-                // https; любой иной адрес — подмена, и качать его незачем.
-                Diag.log(c, "update", "адрес APK не https — качание отменено")
-                return null
+        var ready = false
+        try {
+            cancel.throwIfCanceled()
+            val dir = File(c.cacheDir, UPDATE_DIR).apply { mkdirs() }
+            val cutoff = System.currentTimeMillis() - KEEP_MS
+            dir.listFiles()?.forEach { file ->
+                if (file.name.startsWith(APK_PREFIX) && file.extension == "apk" && file.lastModified() < cutoff) {
+                    file.delete()
+                }
             }
             val req = Request.Builder().url(url).header("User-Agent", UA).build()
-            val verified = client.newCall(req).execute().use { resp ->
+            val call = client.newCall(req)
+            cancel.setOnCancelListener { call.cancel() }
+            val verified = call.execute().use { resp ->
                 if (!resp.isSuccessful) return null
                 val body = resp.body ?: return null
                 val total = body.contentLength()
-                // Staging — РЯДОМ с конечным файлом (та же папка): перенос
-                // renameTo тогда надёжен, а FileProvider наружу не показывает
-                // ничего: временное имя оканчивается на ".part", не ".apk".
-                val out = File(c.filesDir, APK_FILE + ".part")
-                staging = out
+                val out = File.createTempFile(APK_PREFIX, ".part", dir).also { staging = it }
                 body.byteStream().use { input ->
-                    out.outputStream().use { fos ->
-                        val buf = ByteArray(32 * 1024)
+                    out.outputStream().use { output ->
+                        val buffer = ByteArray(32 * 1024)
                         var done = 0L
                         while (true) {
-                            val n = input.read(buf)
-                            if (n < 0) break
-                            fos.write(buf, 0, n)
-                            done += n
+                            val count = input.read(buffer)
+                            if (count < 0) break
+                            output.write(buffer, 0, count)
+                            done += count
                             onProgress(done, total)
                         }
                     }
                 }
-                // Обрыв по сети: сервер назвал размер, а пришло меньше — не файл.
-                if (total >= 0 && out.length() != total) {
-                    Diag.log(c, "update", "качание оборвалось: ${out.length()} из $total байтов")
-                    return null
-                }
+                cancel.throwIfCanceled()
+                if (total >= 0 && out.length() != total) return null
                 if (!isCompatibleUpdate(c, out)) return null
-                val ready = File(c.filesDir, APK_FILE)
-                runCatching { ready.delete() }
-                if (!out.renameTo(ready)) {
-                    Diag.log(c, "update", "проверенный APK не переложен в рабочую папку")
-                    return null
-                }
-                staging = null
-                ready
+                val verifiedFile = File(dir, "${out.nameWithoutExtension}.apk")
+                if (!out.renameTo(verifiedFile)) return null
+                staging = verifiedFile
+                verifiedFile
             }
-            verified
-        } catch (e: Exception) {
-            null
+            cancel.throwIfCanceled()
+            ready = true
+            return verified
+        } catch (_: Exception) {
+            return null
         } finally {
-            staging?.let { runCatching { it.delete() } }
+            cancel.setOnCancelListener(null)
+            if (!ready) staging?.delete()
             downloading.set(false)
         }
     }
@@ -248,9 +251,8 @@ object Updater {
     }
 
     /** Передать скачанный APK системному установщику. */
-    fun launchInstaller(act: Activity): Boolean = runCatching {
-        val f = File(act.filesDir, APK_FILE)
-        if (!f.exists()) return false
+    fun launchInstaller(act: Activity, f: File): Boolean = runCatching {
+        if (!f.isFile) return false
         val uri = FileProvider.getUriForFile(act, "${act.packageName}.fileprovider", f)
         val i = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, "application/vnd.android.package-archive")
