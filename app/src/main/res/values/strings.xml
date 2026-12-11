@@ -347,8 +347,9 @@
     <string name="catalog_add">Добавить библиотеку</string>
     <string name="catalog_add_ok">Добавить</string>
     <string name="catalog_added">Библиотека добавлена: %1$s</string>
-    <string name="catalog_url_dialog">Адрес библиотеки (OPDS)</string>
-    <string name="catalog_url_hint">http://flibusta.is/opds</string>
+    <string name="catalog_url_dialog">Добавить библиотеку по ссылке</string>
+    <string name="catalog_url_hint">Адрес OPDS, XML или OpenSearch</string>
+    <string name="catalog_search_only">Чтобы найти книгу в этой библиотеке, открой поиск.</string>
     <string name="catalog_bad_url">Не похоже на адрес библиотеки — проверь ссылку</string>
     <string name="catalog_remove">Удалить библиотеку</string>
     <string name="catalog_remove_ask">Удалить библиотеку „%1$s“?</string>

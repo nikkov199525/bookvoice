@@ -524,12 +524,12 @@ class DownloadService : Service() {
                 // «обход прервался: timeout»): медленное зеркало не всегда
                 // укладывается в 45 секунд с первого захода, а сдавать весь
                 // хвост списка из-за одной страницы — терять книги.
-                var f: OpdsNet.Fetch? = null
+                var f: OpdsFeed? = null
                 var pageErr: Throwable? = null
                 for (attempt in 1..2) {
                     if (cancelled) break
                     try {
-                        f = OpdsNet.get(this, url, acceptFeed)
+                        f = OpdsNet.feed(this, url, acceptFeed, discoverSearch = false)
                         pageErr = null
                         break
                     } catch (e: Throwable) {
@@ -541,7 +541,7 @@ class DownloadService : Service() {
                 }
                 if (cancelled) break
                 if (f == null) { listFail = pageErr; break }
-                val feed = OpdsParser.parse(f.finalUrl, f.bytes)
+                val feed = f
                 if (pages == 0 && feed.title.isNotBlank()) {
                     // Заголовок ленты — но флибуста подписывает страницы служебно:
                     // «Книги автора Имя», «Произведения серии «Название»». Имя
