@@ -1090,6 +1090,9 @@ class SpeechPlayer(context: Context) {
      *  перечитывать фразу на каждом шаге незачем (см. [restartDirectForRate]). */
     private val directRateRunnable = Runnable { restartDirectForRate() }
 
+    /** Когда началась прямая фраза — по ней считаем настоящую скорость речи. */
+    private val directStartedAt = HashMap<Long, Long>()
+
     /** До какого знака фразы дошёл сетевой движок ([onRangeStart] слушателя).
      *  Нужно для журнала: по этой метке видно, ГДЕ он запнулся (жалоба
      *  05.10.2026 «пауза после слова „еду“», журнал 21:52). */
@@ -3316,9 +3319,6 @@ class SpeechPlayer(context: Context) {
     private var observedCharsPerSec = 0f
     private var observedAtSpeed = 1f
 
-    /** Когда началась прямая фраза — по ней считаем настоящую скорость речи. */
-    private val directStartedAt = HashMap<Long, Long>()
-
     /** Оценка темпа речи для сроков ожидания. Нет замера — берём прежнюю
      *  константу, а для сетевого движка сразу осторожную треть от неё: он уже
      *  показал, что медленный. */
@@ -3862,7 +3862,7 @@ class SpeechPlayer(context: Context) {
         val dropped = directQueue.mapNotNull { pending[it]?.text?.take(30) }
         // Засечки выброшенных заявок больше не нужны: без этого карты замеров
         // копили бы по записи на каждую отменённую прыжком фразу.
-        directQueue.forEach { directStartedAt.remove(it); directHeardTo.remove(it) }
+        directQueue.forEach(::clearDirectTiming)
         directQueue.clear()
         directAskedAt.clear()
         ackSilentInRow = 0
