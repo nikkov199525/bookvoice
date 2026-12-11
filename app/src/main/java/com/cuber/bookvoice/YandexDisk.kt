@@ -125,14 +125,8 @@ object YandexDisk {
     /** Меняем код из адреса на токен. null — получилось; иначе текст для владельца.
      *  Код и токен в журнал не пишем никогда: журнал владелец отправляет нам. */
     fun exchange(c: Context, code: String, state: String?): String? {
-        val p = prefs(c)
-        val verifier = p.getString(KEY_VERIFIER, null)
-            ?: return c.getString(R.string.yandex_login_fail)
-        val expect = p.getString(KEY_STATE, null)
-        if (expect != null && state != null && expect != state) {
-            Diag.log(c, "sync", "вход в Яндекс: чужой state")
-            return c.getString(R.string.yandex_login_fail)
-        }
+        if (state.isNullOrBlank()) return c.getString(R.string.yandex_login_fail)
+        val verifier = takeVerifier(c, state) ?: return c.getString(R.string.yandex_login_fail)
         return try {
             val form = FormBody.Builder()
                 .add("grant_type", "authorization_code")
@@ -153,19 +147,43 @@ object YandexDisk {
                     Diag.log(c, "sync", "вход в Яндекс: отказ ($why)")
                     return c.getString(R.string.yandex_login_fail)
                 }
-                p.edit {
-                    putString(KEY_TOKEN, token)
-                    remove(KEY_VERIFIER)
-                    remove(KEY_STATE)
-                }
-                whoami(token)?.let { p.edit { putString(KEY_USER, it) } }
+                if (!completeLogin(c, state, token, whoami(token))) return c.getString(R.string.yandex_login_fail)
                 Diag.log(c, "sync", "вход в Яндекс выполнен")
                 null
             }
         } catch (e: Exception) {
             Diag.log(c, "sync", "вход в Яндекс: ${e.message}")
             c.getString(R.string.yandex_login_fail)
+        } finally {
+            clearState(c, state)
         }
+    }
+
+    @Synchronized
+    private fun takeVerifier(c: Context, state: String): String? {
+        val p = prefs(c)
+        if (state != p.getString(KEY_STATE, null)) return null
+        val verifier = p.getString(KEY_VERIFIER, null) ?: return null
+        p.edit { remove(KEY_VERIFIER) }
+        return verifier
+    }
+
+    @Synchronized
+    private fun completeLogin(c: Context, state: String, token: String, user: String?): Boolean {
+        val p = prefs(c)
+        if (state != p.getString(KEY_STATE, null)) return false
+        p.edit {
+            putString(KEY_TOKEN, token)
+            putString(KEY_USER, user)
+            remove(KEY_STATE)
+        }
+        return true
+    }
+
+    @Synchronized
+    private fun clearState(c: Context, state: String) {
+        val p = prefs(c)
+        if (state == p.getString(KEY_STATE, null)) p.edit { remove(KEY_STATE) }
     }
 
     /** Ответ Диска: [body] — содержимое файла (null — файла ещё нет),

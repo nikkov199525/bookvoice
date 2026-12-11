@@ -1511,6 +1511,10 @@
     <string name="sync_same">Всё уже совпадает</string>
     <string name="sync_err_no_dir">Папка синхронизации не выбрана</string>
     <string name="sync_err_write">Не получилось записать файл синхронизации в папку</string>
+    <string name="sync_err_access">Не получилось получить доступ к данным синхронизации</string>
+    <string name="sync_busy">Синхронизация уже идёт</string>
+    <string name="sync_quotes_received">Добавлено цитат: %1$d</string>
+    <string name="sync_invalid_book_name">Недопустимое имя файла книги</string>
     <!-- 28.09.2026: место синхронизации выбирает владелец. Раньше приложение
          решало само, а подсказки оставались яндексовыми — человек читал про
          Яндекс.Диск, а файл уезжал в Google. -->

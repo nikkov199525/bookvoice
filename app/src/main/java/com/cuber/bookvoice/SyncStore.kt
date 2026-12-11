@@ -13,6 +13,7 @@ import org.json.JSONObject
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.ConcurrentHashMap
 import androidx.core.content.edit
 import androidx.core.net.toUri
 
@@ -398,7 +399,7 @@ object SyncStore {
      *  фонового прогона — книги это десятки мегабайт, и решать про них должен
      *  владелец, а не фон. */
     fun sync(c: Context, withBooks: Boolean = true): Result {
-        if (!running.compareAndSet(false, true)) return Result(0, 0, 0, null)
+        if (!running.compareAndSet(false, true)) return Result(0, 0, 0, c.getString(R.string.sync_busy))
         try {
             // Место выбирает владелец (см. kind/cloudFor). Выбрано облако, а вход
             // потерян — об этом и говорим: молча уходить в папку нельзя, иначе
@@ -418,9 +419,9 @@ object SyncStore {
             val (got, sent) = apply(c, merged, remote.books)
             // Удаление — до записи файла и до подсчёта книг (msg6142): убранная
             // книга не должна ни уехать обратно в файл, ни остаться в плане.
-            val del = unionMarks(marks(c), remote.del)
-            saveMarks(c, del)
+            val del = mergeMarks(c, remote.del)
             val gone = applyMarks(c, del)
+            val quotes = applyQuotes(c, remote.quotes)
             // Пишем СВОЙ файл; книга важнее порядка, как и в облаке. [merged],
             // а не [remote.books]: свои свежие места обязаны попасть в файл.
             if (!writeDocInTree(c, tree, own, dropDead(merged, del), remote.quotes, del)) {
@@ -428,7 +429,7 @@ object SyncStore {
             }
             // Цитаты — второй блок файла (первый — книги).
             return finish(c, Result(
-                got, sent, countNewQuotes(c, remote.quotes), null,
+                got, sent, quotes, null,
                 gone = gone.size,
             ))
         } catch (e: Exception) {
@@ -455,9 +456,9 @@ object SyncStore {
         val (got, sent) = apply(c, all, remote.books)
         // Удаление — до плана книг (msg6142): убранная книга не должна попасть
         // ни в заливку, ни в забор, ни обратно в файл.
-        val del = unionMarks(marks(c), remote.del)
-        saveMarks(c, del)
+        val del = mergeMarks(c, remote.del)
         val gone = applyMarks(c, del)
+        val quotes = applyQuotes(c, remote.quotes)
         val body = root(
             dropDead(all, del),
             unionQuotes(QuoteStore.all(c), remote.quotes),
@@ -491,7 +492,7 @@ object SyncStore {
             }
         }
         return finish(c, Result(
-            got, sent, remote?.quotes?.let { rq -> countNewQuotes(c, rq) } ?: 0, null,
+            got, sent, quotes, null,
             booksUp, booksFailed, gone.size, moved,
         ))    }
 
@@ -612,7 +613,7 @@ object SyncStore {
     /** Попытки залить книгу, у которой размер на Диске не сходится: имя →
      *  подпись «своё/чужое». Живёт в памяти процесса: за один запуск одну и ту
      *  же пару размеров второй раз не пробуем, иначе заливка идёт по кругу. */
-    private val stuckUp = HashMap<String, String>()
+    private val stuckUp = ConcurrentHashMap<String, String>()
 
     private fun alreadyStuck(k: String, mark: String): Boolean = stuckUp[k] == mark
 
@@ -716,11 +717,14 @@ object SyncStore {
      *  тот же (имя файла), а записи в файле синхронизации уже лежат. */
     fun pullBooks(c: Context, plan: BookPlan): Pair<Int, String?> {
         if (plan.down.isEmpty()) return 0 to null
+        if (plan.down.any { !isBookFilename(it) }) return 0 to c.getString(R.string.sync_invalid_book_name)
         if (!moving.compareAndSet(false, true)) return 0 to c.getString(R.string.sync_books_busy)
         try {
             val cloud = cloudFor(c)
                 ?: return 0 to (booksTrouble(c) ?: c.getString(R.string.sync_books_need_cloud))
             val dir = File(c.filesDir, "books").apply { mkdirs() }
+            val root = File(c.filesDir.canonicalFile, "books")
+            if (!dir.isDirectory || dir.canonicalFile != root) return 0 to c.getString(R.string.sync_err_access)
             // 09.12.2026: книга могла уехать на Диск под названием, а на этом
             // телефоне лежать под служебным («download.fb2.zip»). Те же мегабайты
             // вторым файлом заводим только если это правда другая книга.
@@ -733,6 +737,9 @@ object SyncStore {
                     continue
                 }
                 val dest = File(dir, name)
+                if (dest.canonicalFile != File(root, name) || (dest.exists() && !dest.isFile)) {
+                    return done to c.getString(R.string.sync_invalid_book_name)
+                }
                 // Файл уже лежит (забрали раньше, а запись потерялась) — заводим
                 // запись и идём дальше: те же мегабайты второй раз не тянем.
                 if (!dest.isFile || dest.length() == 0L) {
@@ -752,6 +759,9 @@ object SyncStore {
             moving.set(false)
         }
     }
+
+    private fun isBookFilename(name: String): Boolean =
+        name.isNotBlank() && name != "." && name != ".." && name.none { it == '/' || it == '\\' || it.isISOControl() }
 
     /** Откуда брать файл книги для заливки. Своя книга (file://) уходит прямо со
      *  своего места; чужая (content:// из выбранной папки) — копией в кэше: тело
@@ -822,9 +832,7 @@ object SyncStore {
         val k = bookKey(c, rec)
         if (key(rec.name).isBlank()) return
         val cn = runCatching { cloudNameMap(c)[rec.uri] ?: rec.name }.getOrDefault(rec.name)
-        val marks = marks(c).filterNot { it.key == k } +
-            Mark(k, rec.name, System.currentTimeMillis(), sizeOf(c, rec.uri), cn)
-        saveMarks(c, marks)
+        mergeMarks(c, listOf(Mark(k, rec.name, System.currentTimeMillis(), sizeOf(c, rec.uri), cn)))
         Diag.log(c, "sync", "книга удалена, метка для второго устройства: ${rec.name}")
     }
 
@@ -836,7 +844,9 @@ object SyncStore {
         return parseMarks(runCatching { JSONArray(raw) }.getOrNull())
     }
 
-    private fun saveMarks(c: Context, list: List<Mark>) {
+    @Synchronized
+    private fun mergeMarks(c: Context, incoming: List<Mark>): List<Mark> {
+        val list = unionMarks(marks(c), incoming)
         val arr = JSONArray()
         list.sortedByDescending { it.at }.take(DEL_KEEP).forEach { m ->
             val o = JSONObject().put("key", m.key).put("name", m.name).put("at", m.at)
@@ -845,6 +855,7 @@ object SyncStore {
             arr.put(o)
         }
         prefs(c).edit { putString(KEY_DEL, arr.toString()) }
+        return list
     }
 
     private fun parseMarks(arr: JSONArray?): List<Mark> {
@@ -892,6 +903,7 @@ object SyncStore {
         val nameCounts = HashMap<String, Int>()
         recs.forEach { nameCounts.merge(key(it.name), 1) { a, b -> a + b } }
         val removed = HashSet<String>()
+        val candidates = LinkedHashMap<String, Mark>()
         for (rec in recs) {
             val nk = key(rec.name)
             // 09.12.2026: совпадение по ключу «имя#размер»; старый ключ (просто
@@ -903,22 +915,26 @@ object SyncStore {
                 else null
             if (m == null) continue
             if (maxOf(rec.lastOpenedAt, rec.addedAt) >= m.at) continue
-            BookStore.remove(c, rec.uri)
+            candidates[rec.uri] = m
+        }
+        val root = File(c.filesDir.canonicalFile, "books")
+        for (rec in BookStore.removeAll(c, candidates.keys)) {
+            val mark = candidates.getValue(rec.uri)
             // Свой скачанный файл (каталог кладёт книги во внутреннюю папку)
             // убираем вместе с записью: он наш, а не владельца, и без записи он
             // был бы мусором. Файл в папке владельца не трогаем — его удаляет
             // только явное «удалить с файлом» на самом устройстве.
             if (rec.uri.startsWith("file:")) {
-                val f = rec.uri.toUri().path?.let { File(it) }
-                if (f != null && f.path.startsWith(c.filesDir.path)) {
-                    runCatching { f.delete() }
+                runCatching {
+                    val f = rec.uri.toUri().path?.let(::File)?.absoluteFile ?: return@runCatching
+                    if (f.isFile && f.canonicalFile == f && f.path.startsWith(root.path + File.separator)) f.delete()
                 }
             }
             BookCache.remove(c, rec.uri.toUri())
             hideFromScan(c, rec.uri)
             // 09.12.2026: ключ метки, а не книги: по нему moveDeleted находит файл
             // на Диске (в нём ещё и облачное имя).
-            removed.add(m.key)
+            removed.add(mark.key)
             Diag.log(c, "sync", "книга убрана с полки по метке удаления: ${rec.name}")
         }
         return removed
@@ -964,13 +980,13 @@ object SyncStore {
         val quotes = unionQuotes(QuoteStore.all(c), carried.quotes)
         setCarry(c, books, quotes, del)
         File(c.cacheDir, FILE_NAME).apply {
-            writeText(root(books, quotes, del).toString(), Charsets.UTF_8)
+            synchronized(this@SyncStore) { writeAtomically { it.write(root(books, quotes, del).toString()) } }
         }
     }.getOrNull()
 
     /** Файл, принесённый вручную. */
     fun importBytes(c: Context, bytes: ByteArray): Result {
-        if (!running.compareAndSet(false, true)) return Result(0, 0, 0, null)
+        if (!running.compareAndSet(false, true)) return Result(0, 0, 0, c.getString(R.string.sync_busy))
         try {
             val remote = parse(String(bytes, Charsets.UTF_8))
                 ?: return finish(c, Result(0, 0, 0, c.getString(R.string.sync_bad_file)))
@@ -978,12 +994,12 @@ object SyncStore {
             val (got, sent) = apply(c, merged, remote.books)
             // Удаление едет и ручным файлом (msg6142): метки объединяем, убранное
             // убираем, мёртвые записи в файл не пишем.
-            val del = unionMarks(marks(c), remote.del)
-            saveMarks(c, del)
+            val del = mergeMarks(c, remote.del)
             val gone = applyMarks(c, del)
+            val quotes = applyQuotes(c, remote.quotes)
             setCarry(c, merged, unionQuotes(QuoteStore.all(c), remote.quotes), del)
             return finish(c, Result(
-                got, sent, countNewQuotes(c, remote.quotes), null, gone = gone.size,
+                got, sent, quotes, null, gone = gone.size,
             ))
         } catch (e: Exception) {
             return finish(c, Result(0, 0, 0, e.message ?: c.getString(R.string.sync_bad_file)))
@@ -1016,6 +1032,9 @@ object SyncStore {
         // молчать о залитых книгах нельзя (владелец ждёт их появления на Диске).
         if (r.error == null && r.booksUp > 0) {
             text += " " + c.getString(R.string.sync_books_pushed, r.booksUp)
+        }
+        if (r.error == null && r.quotes > 0) {
+            text += " " + c.getString(R.string.sync_quotes_received, r.quotes)
         }
         // Про незалившиеся говорим числом: книга может лежать на полке записью,
         // а файла за ней уже нет — молчать об этом нельзя.
@@ -1147,14 +1166,7 @@ object SyncStore {
     }
 
     private fun readBm(c: Context, uri: String): List<Bm> {
-        val raw = prefs(c).getString("bookmarks_$uri", null) ?: return emptyList()
-        return runCatching {
-            val arr = JSONArray(raw)
-            (0 until arr.length()).map {
-                val o = arr.getJSONObject(it)
-                Bm(o.optInt("ch"), o.optInt("s"), o.optString("t"))
-            }
-        }.getOrDefault(emptyList())
+        return BookmarkStore.read(c, uri).map { Bm(it.chapter, it.sentence, it.label) }
     }
 
     /** Закладки — объединение по месту (глава + предложение): имя закладки у
@@ -1225,11 +1237,12 @@ object SyncStore {
             val win = better(ls, r)
             if (win === r) {
                 if (!samePlace(ls, r)) {
-                    BookStore.upsert(c, rec.copy(
+                    val saved = BookStore.updateIfUnchanged(c, rec, rec.copy(
                         status = r.status, chapter = r.chapter,
                         sentence = r.sentence, readPct = r.readPct, favorite = r.favorite,
+                        lastOpenedAt = r.at,
                     ))
-                    got++
+                    if (saved) got++
                 }
             } else if (!samePlace(ls, r)) {
                 sent++
@@ -1259,14 +1272,19 @@ object SyncStore {
             a.status == b.status && a.readPct == b.readPct && a.favorite == b.favorite
 
     private fun writeBm(c: Context, uri: String, list: List<Bm>) {
-        val arr = JSONArray()
-        list.forEach { arr.put(JSONObject().put("ch", it.ch).put("s", it.s).put("t", it.t)) }
-        prefs(c).edit { putString("bookmarks_$uri", arr.toString()) }
+        BookmarkStore.merge(c, mapOf(uri to list.map { Bookmark(it.ch, it.s, it.t) }))
     }
 
-    private fun countNewQuotes(c: Context, remote: List<Quote>): Int {
-        val have = QuoteStore.all(c).map { it.id }.toHashSet()
-        return remote.count { it.id !in have }
+    private fun applyQuotes(c: Context, remote: List<Quote>): Int {
+        if (remote.isEmpty()) return 0
+        val records = BookStore.all(c).groupBy { key(it.displayTitle) }
+        val localQuotes = remote.map { quote ->
+            val book = records[key(quote.bookTitle)].orEmpty().filter {
+                quote.author == null || it.author.equals(quote.author, ignoreCase = true)
+            }.singleOrNull()
+            if (book == null || BookStore.byUri(c, quote.uri) != null) quote else quote.copy(uri = book.uri)
+        }
+        return QuoteStore.addNew(c, localQuotes) ?: error(c.getString(R.string.sync_err_write))
     }
 
     // ---------------- Файл ----------------
