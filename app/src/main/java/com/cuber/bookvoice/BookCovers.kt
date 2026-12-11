@@ -99,9 +99,7 @@ internal class BookCovers(
          *  единицы миллисекунд; всё, что дольше, — повод посмотреть в журнал). */
         const val SLOW_LOAD_MS = 50L
 
-        /** Обложка PDF: границы плотности отрисовки. Ниже 24 dpi получается
-         *  каша, выше 200 — картинка в тысячи точек, то есть память впустую. */
-        const val MIN_PDF_DPI = 24f
+        /** Верхний предел плотности отрисовки маленьких PDF-страниц. */
         const val MAX_PDF_DPI = 200f
 
         /** Качество JPEG для отрисованной страницы: обложка в карточке, потерь
@@ -513,14 +511,19 @@ internal class BookCovers(
                         val ptWidth = page.width
                         val ptHeight = page.height
                         if (ptWidth <= 0 || ptHeight <= 0) return@use null
-                        val scale = widthPx.toFloat() / ptWidth
+                        val scale = pdfCoverScale(ptWidth.toFloat(), ptHeight.toFloat())
                         val w = (ptWidth * scale).toInt().coerceAtLeast(1)
                         val h = (ptHeight * scale).toInt().coerceAtLeast(1)
                         val bmp = createBitmap(w, h)
                         // Белая подложка: страница бывает с прозрачностью, и тогда
                         // пустой лист выглядел бы чёрным прямоугольником.
-                        bmp.eraseColor(Color.WHITE)
-                        page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        try {
+                            bmp.eraseColor(Color.WHITE)
+                            page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        } catch (e: Exception) {
+                            bmp.recycle()
+                            throw e
+                        }
                         bmp
                     }
                 }
@@ -544,10 +547,12 @@ internal class BookCovers(
             // Зашифрованные с пустым паролем открываем — как в PdfParser.
             if (doc.isEncrypted) runCatching { doc.setAllSecurityToBeRemoved(true) }
             val page = doc.getPage(0)
-            val box = page.mediaBox ?: page.cropBox
-            val ptWidth = box?.width ?: 0f
-            if (ptWidth <= 0f) return null
-            val dpi = (widthPx * 72f / ptWidth).coerceIn(MIN_PDF_DPI, MAX_PDF_DPI)
+            val box = page.cropBox ?: return null
+            val rotated = page.rotation % 180 != 0
+            val ptWidth = if (rotated) box.height else box.width
+            val ptHeight = if (rotated) box.width else box.height
+            if (ptWidth <= 0f || ptHeight <= 0f || !ptWidth.isFinite() || !ptHeight.isFinite()) return null
+            val dpi = (72f * pdfCoverScale(ptWidth, ptHeight)).coerceAtMost(MAX_PDF_DPI)
             PDFRenderer(doc).renderImageWithDPI(0, dpi, ImageType.RGB)
         } catch (_: OutOfMemoryError) {
             // Большой PDF на слабом телефоне: не роняем полку, показываем заглушку.
@@ -560,6 +565,8 @@ internal class BookCovers(
             runCatching { doc?.close() }
         }
     }
+
+    private fun pdfCoverScale(width: Float, height: Float): Float = minOf(widthPx / width, 2f * heightPx / height)
 
     private fun encodeJpeg(bmp: Bitmap): ByteArray? {
         val out = ByteArrayOutputStream()
@@ -824,7 +831,7 @@ internal class BookCovers(
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
         var sample = 1
-        while (bounds.outWidth / (sample * 2) >= widthPx && bounds.outHeight / (sample * 2) >= heightPx) {
+        while (bounds.outWidth / sample / 2 >= widthPx || bounds.outHeight / sample / 2 >= heightPx) {
             sample *= 2
         }
         val opts = BitmapFactory.Options().apply {
