@@ -1220,31 +1220,8 @@ class MainActivity : AppCompatActivity(), ReaderEngine.Host {
         if (AllFiles.granted(this)) return null
         if (uri.scheme != "file") return null
         val path = uri.path ?: return null
-        if (!BookStore.externalPath(path)) return null
+        if (!BookStore.externalPath(path) || File(path).canRead()) return null
         return getString(R.string.book_file_no_access, currentName ?: uri.lastPathSegment ?: path)
-    }
-
-    /** Сказать причину и САМОМУ открыть «Доступ ко всем файлам». Окно читалки
-     *  закрываем тем же порядком, что и [failOpen]: книга не открылась — пустого
-     *  окна человек видеть не должен.
-     *
-     *  24.10.2026, просьба Сержа: «мне нужно, чтобы приложение само зашло, куда
-     *  нужно, а я просто нажал галочку разрешить». Прежде здесь было наше окно с
-     *  кнопкой «Открыть настройки» — лишний шаг и лишние слова. Своего окна
-     *  «Разрешить/Запретить» для этого разрешения в Android нет вовсе, поэтому
-     *  сразу открываем системный экран доступа; он же и есть единственный вход. */
-    private fun askAllFiles(reason: String) {
-        Diag.log(
-            this, "activity",
-            "нет доступа ко всем файлам — книга не открылась; адрес: $currentUri"
-        )
-        toast(reason)
-        binding.tvHeader.showStatus(reason)
-        // Пауза — чтобы объявление успело начаться: экран настроек забирает звук.
-        binding.tvHeader.postDelayed({
-            AllFiles.openSettings(this)
-            finish()
-        }, 1200)
     }
 
     private fun openBook(uri: Uri, chapter: Int, sentence: Int, rewindOnOpen: Boolean = false) {
@@ -1369,11 +1346,7 @@ class MainActivity : AppCompatActivity(), ReaderEngine.Host {
                     // про формат — значит отправлять человека искать поломку в
                     // целом файле (см. [accessBlockedReason]).
                     val blocked = accessBlockedReason(uri)
-                    if (blocked != null) {
-                        askAllFiles(blocked)
-                        return@post
-                    }
-                    failOpen(gone
+                    failOpen(blocked ?: gone
                         ?: unreadableFormatMessage()
                         ?: "Не удалось открыть: формат не поддерживается или файл повреждён")
                     return@post
@@ -2402,7 +2375,7 @@ class MainActivity : AppCompatActivity(), ReaderEngine.Host {
         // Порог, после которого жест считается вертикальным, — как у платформы
         // (чуть больше касания, чтобы дрожь пальца не листала страницы).
         val pageSlop = (12 * resources.displayMetrics.density).toInt()
-        binding.sentenceList.setOnTouchListener { _, e ->
+        binding.sentenceList.handlePageGesture = gesture@{ e ->
             // 30.10.2026: сначала щипок по тексту (см. [installPinch]) — он
             // смотрит на два пальца, а жест одним касанием разбирается ниже.
             if (::fontPinch.isInitialized) fontPinch.onTouchEvent(e)
@@ -2461,7 +2434,7 @@ class MainActivity : AppCompatActivity(), ReaderEngine.Host {
                         velocityTracker = null
                         true
                     } else {
-                        val tracker = velocityTracker ?: return@setOnTouchListener false
+                        val tracker = velocityTracker ?: return@gesture false
                         tracker.addMovement(e)
                         tracker.computeCurrentVelocity(1000)
                         val vx = tracker.xVelocity
@@ -6066,8 +6039,6 @@ class MainActivity : AppCompatActivity(), ReaderEngine.Host {
         // (и запоминаем — вернуть надо тем же значением).
         voiceSavedViews.add(binding.sentenceList to binding.sentenceList.visibility)
         binding.sentenceList.visibility = View.GONE
-        binding.voicePanel.layoutParams =
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
         binding.voiceScroll.layoutParams =
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
     }
@@ -6083,10 +6054,6 @@ class MainActivity : AppCompatActivity(), ReaderEngine.Host {
         // настройки могли поменять (ушли в «Реплики» или в Настройки), и простое
         // возвращение прежних значений показало бы устаревшее.
         applyReaderUi()
-        binding.voicePanel.layoutParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        )
         binding.voiceScroll.layoutParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT

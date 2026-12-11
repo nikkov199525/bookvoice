@@ -91,7 +91,6 @@ class LibraryActivity(private val act: SectionActivity) {
 
     // 30.09.2026: про выключенный «Доступ ко всем файлам» говорим один раз за
     // запуск — иначе фраза звучала бы при каждом открытии полки.
-    private var accessMissingTold = false
 
     // 07.11.2026: о неоткрывающейся папке книг спрашиваем один раз за показ
     // полки — иначе окно выскакивало бы при каждом возврате из книги.
@@ -143,7 +142,6 @@ class LibraryActivity(private val act: SectionActivity) {
     // Копирование книги, открытой снаружи (30.09.2026): пока идёт — второй раз
     // не запускаем; если ждём «Доступ ко всем файлам» — помним, что повторить.
     private var importBusy = false
-    private var pendingImport: Pair<Uri, String>? = null
 
     // Вид полки (msg646/649): список (полные строки) или сетка (текстовые
     // карточки, без обложек). Помним выбор между запусками.
@@ -265,7 +263,8 @@ class LibraryActivity(private val act: SectionActivity) {
      *  вечный грант, запомнить, сканировать). Старые записи НЕ трогаем: они
      *  живые, их файлы никуда не делись. */
     internal fun openBooksFolderPicker(initial: Uri?) {
-        act.openTreePicker(initial) { tree -> if (tree != null) onFolderPicked(tree) }
+        if (act is LibraryWindowActivity) act.chooseBooksFolder(initial)
+        else act.openTreePicker(initial) { tree -> if (tree != null) onFolderPicked(tree) }
     }
 
     /** Файл для менеджера показываем только книжный. Одно место на полку и
@@ -408,14 +407,6 @@ class LibraryActivity(private val act: SectionActivity) {
      *  onResume Activity; переключение вкладок больше не поднимает окно, и явного
      *  входа «по вкладке» нет (msg1676+) — сюда всегда возвращаются «снизу». */
     fun resume() {
-        // Возврат из системного экрана «Доступ ко всем файлам»: копирование книги
-        // снаружи, которое ждало разрешения, повторяем сразу (30.09.2026). Не дал
-        // доступа — кладём копию в память приложения, чтобы книга всё равно
-        // открылась.
-        pendingImport?.let { (uri, name) ->
-            pendingImport = null
-            if (AllFiles.granted(act)) startImport(uri, name) else startInternalImport(uri, name)
-        }
         // Первый показ полки в этом окне = запуск приложения (возвраты из книги
         // и окон-поверх сюда не считаются). Нужен «Что нового» (#18): окошко
         // живёт только в запуск (msg4125), а не при каждом возврате.
@@ -506,33 +497,24 @@ class LibraryActivity(private val act: SectionActivity) {
             //Главной папки нет, но человек добавил свои для сканирования —
             //скан всё равно должен идти (20.11.2026).
             Diag.log(act, "shelf", "папки книг нет, но есть папки для сканирования — сканую их")
-            scanInBackground { refresh() }
+            scanInBackground {
+                refresh()
+                offerScanFolderRecovery()
+            }
         } else if (treeNow != null) {
             Thread {
                 val reachable = folderReachable(treeNow)
                 act.runOnUiThread {
                     if (act.isFinishing || act.isDestroyed) return@runOnUiThread
                     if (reachable) {
-                        scanInBackground { refresh() }
+                        scanInBackground {
+                            refresh()
+                            offerScanFolderRecovery()
+                        }
                     } else if (!folderAskShown) {
                         folderAskShown = true
-                        // 12.11.2026: папка не открылась НИ одним путём. Самая
-                        // частая причина после обновления приложения — прошивка
-                        // сняла «Доступ ко всем файлам». Тогда ведём прямо на
-                        // системный экран этого доступа, а не «выбери папку
-                        // заново»: перевыбор папки без этого доступа тоже упрётся.
-                        val noAllFiles = !AllFiles.granted(act)
-                        val ask = if (noAllFiles) "включить доступ ко всем файлам"
-                        else "выбрать папку заново"
-                        Diag.log(
-                            act, "shelf",
-                            "папка книг не открывается ни одним путём: прошу $ask",
-                        )
-                        if (noAllFiles) {
-                            AllFiles.ask(act, getString(R.string.folder_lost_all_files_msg))
-                        } else {
-                            askRepickFolder(R.string.folder_lost_title, R.string.folder_lost_msg)
-                        }
+                        askRepickFolder(R.string.folder_lost_title, R.string.folder_lost_msg)
+                        if (ScanFolders.list(act).isNotEmpty()) scanInBackground { refresh() }
                     }
                 }
             }.start()
@@ -558,6 +540,14 @@ class LibraryActivity(private val act: SectionActivity) {
         // Запуск «Открыть с помощью» (msg748): внешний файл уже открыт в build(),
         // авто-возврат к последней книге сейчас не нужен — остальное (скан, полка)
         // выполняется как обычно.
+        if (!suppress && !launchExternal && treeNow == null &&
+            !prefs.getBoolean(KEY_FOLDER_ACCESS_EXPLAINED, false)
+        ) {
+            refresh()
+            showFolderAccessIntro()
+            return
+        }
+
         val startPref = prefs.getString(MainActivity.KEY_START, MainActivity.START_LAST)
         // 07.11.2026 (жалобы «последняя книга не открывается сама»): решение о
         // авто-открытии пишем ЦЕЛИКОМ — по одной строке видно, что помешало:
@@ -836,7 +826,24 @@ class LibraryActivity(private val act: SectionActivity) {
      *  холодный старт молча уходил на полку вместо книги: по жалобе выходило
      *  «вышел из программы — последняя книга не открывается». Одна проверка на
      *  всё: [BookStore.openable] (он же в открытии записи с полки и в «Продолжить»). */
-    private fun lastBookReadable(u: String): Boolean = BookStore.openable(act, u)
+    private fun lastBookReadable(u: String): Boolean =
+        !requiresFolderAccess(u.toUri()) && BookStore.openable(act, u)
+
+    private fun requiresFolderAccess(uri: Uri): Boolean {
+        if (uri.scheme == "file") {
+            val path = uri.path ?: return false
+            return BookStore.externalPath(path) && !AllFiles.granted(act) && !File(path).canRead()
+        }
+        val folder = runCatching {
+            DocumentsContract.buildTreeDocumentUri(
+                uri.authority ?: return false, DocumentsContract.getTreeDocumentId(uri),
+            )
+        }.getOrNull() ?: return false
+        return !AllFiles.hasFolderAccess(act, folder) &&
+            act.checkUriPermission(
+                uri, android.os.Process.myPid(), android.os.Process.myUid(), Intent.FLAG_GRANT_READ_URI_PERMISSION,
+            ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+    }
 
     // ---------------- Фильтры по статусу ----------------
 
@@ -1010,89 +1017,57 @@ class LibraryActivity(private val act: SectionActivity) {
 
     private var swipeTracker: VelocityTracker? = null
 
-    /** Горизонтальный свайп по полке листает вкладки.
-     *
-     *  29.10.2026, уточнение Сержа: «свайпаю двумя пальцами вправо и влево — так же,
-     *  как листаю главы в книге, и так по всей библиотеке». В книге это делает
-     *  `MainActivity.installSwipe` на списке строк: скринридер одиночные свайпы
-     *  забирает себе, а двухпальцевые отдаёт приложению. Поэтому здесь ТОТ ЖЕ
-     *  способ, а не действия доступности (они, как выяснилось, до нас не доходили):
-     *  слушатель касания на списке книг, на строке вкладок и на заголовке.
-     *
-     *  Считаем жест по скорости и смещению, как в читалке: `dx` больше 60 точек,
-     *  по горизонтали дальше, чем по вертикали, скорость больше 300 точек в
-     *  секунду. Вертикальные двухпальцевые свайпы (прокрутка полки) не трогаем. */
+    private var swipeStartX = 0f
+    private var swipeStartY = 0f
+    private var swipeMulti = false
+    private var trackingSwipe = false
+
+    /** Отслеживает жест полки на уровне окна. Обычные тапы продолжают
+     *  обрабатываться строками и кнопками, включая их действия доступности. */
+    internal fun handleFilterSwipe(event: MotionEvent): Boolean {
+        val tracker = swipeTracker ?: return false
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                tracker.clear()
+                val bounds = android.graphics.Rect()
+                trackingSwipe = listOf(binding.bookList, binding.filterScroll, binding.tvTitle, binding.tvEmpty)
+                    .any { it.getGlobalVisibleRect(bounds) && bounds.contains(event.rawX.toInt(), event.rawY.toInt()) }
+                if (!trackingSwipe) return false
+                swipeStartX = event.x
+                swipeStartY = event.y
+                swipeMulti = false
+                tracker.addMovement(event)
+            }
+            MotionEvent.ACTION_MOVE, MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_POINTER_UP -> {
+                if (!trackingSwipe) return false
+                swipeMulti = swipeMulti || event.pointerCount >= 2
+                tracker.addMovement(event)
+            }
+            MotionEvent.ACTION_UP -> {
+                if (!trackingSwipe) return false
+                trackingSwipe = false
+                tracker.addMovement(event)
+                tracker.computeCurrentVelocity(1000)
+                val vx = tracker.xVelocity
+                tracker.clear()
+                val dx = event.x - swipeStartX
+                val dy = event.y - swipeStartY
+                val horizontal = abs(dx) > dp(SWIPE_MIN_DP / 2) && abs(dx) > abs(dy) && abs(vx) > 300
+                if (horizontal && swipeEnabled() && (swipeMulti || !screenReaderOn())) {
+                    return switchFilter(if (vx < 0) 1 else -1, "свайпом по полке")
+                }
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                trackingSwipe = false
+                tracker.clear()
+            }
+        }
+        return false
+    }
+
     private fun attachFilterSwipes() {
         swipeTracker = VelocityTracker.obtain()
-        var downX = 0f
-        var downY = 0f
-        var multi = false
-        var where = "полка"
-        val listener = View.OnTouchListener { _, e ->
-            val vt = swipeTracker ?: return@OnTouchListener false
-            when (e.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    downX = e.x
-                    downY = e.y
-                    multi = false
-                    vt.clear()
-                    vt.addMovement(e)
-                }
-                MotionEvent.ACTION_MOVE,
-                MotionEvent.ACTION_POINTER_DOWN,
-                MotionEvent.ACTION_POINTER_UP -> {
-                    if (e.pointerCount >= 2) multi = true
-                    vt.addMovement(e)
-                }
-                MotionEvent.ACTION_UP -> {
-                    vt.addMovement(e)
-                    vt.computeCurrentVelocity(1000)
-                    val vx = vt.xVelocity
-                    vt.clear()
-                    val dx = e.x - downX
-                    val dy = e.y - downY
-                    val horiz = abs(dx) > dp(SWIPE_MIN_DP / 2) && abs(dx) > abs(dy) && abs(vx) > 300
-                    // 29.10.2026: жест можно выключить галочкой в настройках
-                    // библиотеки — тогда вкладки свайпом не листаются вовсе.
-                    val allowed = swipeEnabled() && (multi || !screenReaderOn())
-                    if (horiz && allowed) {
-                        Diag.log(
-                            act, "shelf",
-                            "свайп ${if (vx < 0) "влево" else "вправо"} по полке ($where): " +
-                                "dx=${dx.toInt()} dy=${dy.toInt()} vx=${vx.toInt()} " +
-                                "пальцев ${e.pointerCount}${if (multi) " (двумя)" else ""}"
-                        )
-                        switchFilter(if (vx < 0) 1 else -1, "свайпом по полке")
-                        return@OnTouchListener true
-                    }
-                    if (abs(dx) > dp(SWIPE_MIN_DP / 2)) {
-                        // Почему жест не признан свайпом — в журнал: без этого не
-                        // отличить «жест не дошёл» от «дошёл, но не свайп».
-                        Diag.log(
-                            act, "shelf",
-                            "жест по полке не свайп ($where): dx=${dx.toInt()} " +
-                                "dy=${dy.toInt()} vx=${vx.toInt()} пальцев ${e.pointerCount}, " +
-                                "диктор ${if (screenReaderOn()) "включён" else "выключен"}"
-                        )
-                    }
-                }
-                MotionEvent.ACTION_CANCEL -> vt.clear()
-                else -> Unit
-            }
-            false
-        }
-        binding.bookList.setOnTouchListener(listener)
-        binding.filterScroll.setOnTouchListener(listener)
-        binding.tvTitle.setOnTouchListener(listener)
-        // 29.10.2026, жалоба Сержа: «в пустых „Прочитанных“ свайп не работает ни
-        // туда, ни сюда». Список книг на пустой вкладке больше не прячется (см.
-        // activity_library.xml), а касание ловим ещё и на самом сообщении и на
-        // корне окна — на случай, если палец лёг мимо списка.
-        binding.root.setOnTouchListener(listener)
-        binding.tvEmpty.setOnTouchListener(listener)
-        // Жест диктора (действия прокрутки) — вторым путём: на строке вкладок и на
-        // сообщении пустой вкладки. Он приходит не касанием, свайп-слушатель его не
-        // увидит, а на пустой вкладке диктору больше нечего листать.
+        // Скринридер также может прислать действие прокрутки без касания.
         bindScrollActions(binding.filterBar)
         bindScrollActions(binding.tvEmpty)
     }
@@ -1268,7 +1243,7 @@ class LibraryActivity(private val act: SectionActivity) {
             "полка: вкладка $filterMode, сортировка $sortMode, книг ${sorted.size}; " +
                 "первая «${sorted.firstOrNull()?.displayTitle ?: "—"}»",
         )
-        adapter.submit(sorted)
+        adapter.submit(sorted, filterMode, sortMode)
         // Полка построена на этом экземпляре — L1b может не трогать её при
         // возврате из ридера (msg1585: свежий экран без refresh остался бы пустым).
         shelfReady = true
@@ -1927,40 +1902,69 @@ class LibraryActivity(private val act: SectionActivity) {
      * Папки ещё нет — тогда выбирать нечего, открываем выбор папки (и скан
      * запустится сам после выбора, как и раньше).
      */
-    private fun onFolderButton() {
-        if (treeUri() == null) {
-            act.openTreePicker { uri -> if (uri != null) onFolderPicked(uri) }
-            return
+    internal fun chooseBooksFolder() {
+        val initial = treeUri()?.toUri()?.let { tree ->
+            runCatching { DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree)) }
+                .getOrNull()
         }
-        rescanFolder()
+        openBooksFolderPicker(initial)
     }
 
-    private fun onFolderPicked(tree: Uri) {
-        // 07.11.2026 (жалоба тестера: «нажимаю Удалить — книга остаётся в списке»):
-        // разрешение на папку сохранялось ТОЛЬКО НА ЧТЕНИЕ. Пока приложение живо,
-        // удаление и запись шли — система даёт доступ до конца процесса. После
-        // перезапуска SAF отвечал отказом: файл не стирался, запись с полки
-        // снималась, и авто-скан возвращал книгу следующей же строкой. Отсюда
-        // «удаление не происходит». Просим и чтение, и запись — при выборе папки
-        // система даёт оба права по умолчанию. Не дала — откатываемся на чтение,
-        // чтобы папка не потерялась вовсе.
-        val read = Intent.FLAG_GRANT_READ_URI_PERMISSION
-        val write = Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-        val both = runCatching {
-            contentResolver.takePersistableUriPermission(tree, read or write)
-        }.isSuccess
-        if (!both) {
-            // Не дала запись — берём хотя бы чтение, чтобы папка не потерялась.
-            runCatching { contentResolver.takePersistableUriPermission(tree, read) }
+    internal fun chooseBrowseFolder() {
+        if (treeUri() == null) chooseBooksFolder()
+        else if (act is LibraryWindowActivity) act.chooseBooksFolder(additional = true)
+    }
+
+    internal fun onBrowseFolderPicked(tree: Uri) {
+        if (!AllFiles.persistFolder(act, tree, write = true) && !AllFiles.persistFolder(act, tree, write = false)) {
+            toast(getString(R.string.settings_folder_grant_error))
+            return
         }
-        Diag.log(
-            act, "lib",
-            "папка книг: доступ сохранён — " +
-                if (both) "чтение и запись" else "ТОЛЬКО ЧТЕНИЕ (удалять и писать не сможем)",
-        )
+        if (tree.toString() != treeUri()) ScanFolders.add(act, tree)
+        if (fileBrowser.isInitialized()) browser.selectTree(tree)
+        scanInBackground { refresh() }
+    }
+
+    private fun showFolderAccessIntro() {
+        MaterialAlertDialogBuilder(act)
+            .setTitle(R.string.folder_access_intro_title)
+            .setMessage(R.string.folder_access_intro_message)
+            .setPositiveButton(R.string.folder_choose_btn) { _, _ -> chooseBooksFolder() }
+            .setNegativeButton(R.string.all_files_later, null)
+            .show()
+        prefs.edit { putBoolean(KEY_FOLDER_ACCESS_EXPLAINED, true) }
+    }
+
+    private fun offerScanFolderRecovery() {
+        if (!act.hasWindowFocus() || coldAutoOpenPending ||
+            prefs.getBoolean(KEY_SCAN_FOLDER_RECOVERY_SHOWN, false)
+        ) return
+        if (ScanFolders.list(act).none { ScanFolders.needsSelection(act, it) }) return
+        MaterialAlertDialogBuilder(act)
+            .setTitle(R.string.scan_folder_upgrade_title)
+            .setMessage(R.string.scan_folder_upgrade_message)
+            .setPositiveButton(R.string.scan_folders_title) { _, _ ->
+                act.startActivity(Intent(act, SettingsWindowActivity::class.java)
+                    .putExtra(SettingsWindowActivity.EXTRA_SCAN_FOLDERS, true))
+            }
+            .setNegativeButton(R.string.all_files_later, null)
+            .show()
+        prefs.edit { putBoolean(KEY_SCAN_FOLDER_RECOVERY_SHOWN, true) }
+    }
+
+    private fun onFolderButton() {
+        if (treeUri() == null) chooseBooksFolder() else rescanFolder()
+    }
+
+    internal fun onFolderPicked(tree: Uri) {
+        val both = AllFiles.persistFolder(act, tree, write = true)
+        if (!both && !AllFiles.persistFolder(act, tree, write = false)) {
+            toast(getString(R.string.settings_folder_grant_error))
+            return
+        }
         prefs.edit { putString(KEY_TREE, tree.toString()) }
         folderAskShown = false
-        toast(getString(R.string.folder_added))
+        toast(getString(if (both) R.string.folder_added else R.string.settings_folder_read_only))
         rescanFolder()
     }
 
@@ -1968,6 +1972,7 @@ class LibraryActivity(private val act: SectionActivity) {
         toast(getString(R.string.scanning_start))
         scanInBackground { r ->
             refresh()
+            offerScanFolderRecovery()
             val msg = scanResultText(r)
             toast(msg)
             // Про пропущенное по метке говорим и вслух: «скан ничего не добавил»
@@ -2063,11 +2068,8 @@ class LibraryActivity(private val act: SectionActivity) {
 
     /** Скан в фоне — не вешаем UI, названия из файлов читаем отдельно. */
     private fun scanInBackground(done: (ScanReport) -> Unit) {
-        // «Доступ ко всем файлам» и слова о спрятанных книгах — это тост и
-        // объявление, то есть вьюхи: спрашиваем на главном потоке, а по чужим
-        // файлам ходим уже в фоне.
-        val canCheck = !cannotCheckFiles()
         Thread {
+            ScanFolders.reuseFolderGrants(act)
             // msg6161: скан — фоновая работа по чужим файлам, и НИ ОДНО исключение
             // отсюда не должно уходить в сторож падений (BookVoiceApp): тот
             // записывает лог и убивает процесс целиком. Симптом был такой:
@@ -2081,17 +2083,10 @@ class LibraryActivity(private val act: SectionActivity) {
             // чтения (см. scanFolderWithMeta). Проверка чужого файла — запрос к
             // провайдеру, дело небыстрое; зато она же решает, что убирать, так
             // что делаем её здесь один раз и отдаём скану.
-            val deadTwins = if (canCheck) {
-                try {
-                    ArrayList(deadRecords())
-                } catch (_: Throwable) {
-                    ArrayList()
-                }
-            } else {
-                ArrayList()
-            }
+            val deadTwins = ArrayList(runCatching { deadRecords() }.getOrDefault(emptyList()))
             val report0 = try {
-                scanFolderWithMeta(deadTwins)
+                fixRecordNames()
+                treeUri()?.toUri()?.let { scanFolderWithMeta(it, deadTwins, mainFolder = true) } ?: ScanReport(0, 0)
             } catch (_: Throwable) {
                 ScanReport(0, 0)
             }
@@ -2101,7 +2096,7 @@ class LibraryActivity(private val act: SectionActivity) {
             // отдельно и складываем в один итог: и по журналу видно каждую
             // папку, и тост один.
             val extras = try {
-                scanExtraFolders()
+                scanExtraFolders(deadTwins)
             } catch (_: Throwable) {
                 ScanReport(0, 0)
             }
@@ -2124,15 +2119,7 @@ class LibraryActivity(private val act: SectionActivity) {
             // Записи, за которыми нет файла, убираем с полки сразу и без вопросов
             // (28.09.2026, просьба Сержа) — до пересборки списка, чтобы книга не
             // мелькнула на полке ещё раз.
-            val dead = if (canCheck) {
-                try {
-                    dropDeadRecords()
-                } catch (_: Throwable) {
-                    emptyList()
-                }
-            } else {
-                emptyList()
-            }
+            val dead = runCatching { dropDeadRecords() }.getOrDefault(emptyList())
             runOnUiThread {
                 if (!act.isFinishing && !act.isDestroyed) {
                     done(report)
@@ -2146,37 +2133,6 @@ class LibraryActivity(private val act: SectionActivity) {
      *  знает, на каком потоке можно говорить и трогать вьюхи. */
     private fun deadRecords(): List<BookRecord> =
         BookStore.all(act).filter { BookStore.fileGone(act, it.uri) }
-
-    /** Файлы чужих папок для нас невидимы без «Доступа ко всем файлам», и
-     *  проверка «файла нет» в этом случае врёт (журнал Сержа: «записей без
-     *  файлов 27 из 47», хотя файлы на месте). Возвращает true, если судить о
-     *  пропаже файлов нельзя; один раз за запуск говорит вслух, что часть книг
-     *  спрятана, — иначе полка просто выглядит короче и это похоже на пропажу
-     *  (30.09.2026). */
-    private fun cannotCheckFiles(): Boolean {
-        if (AllFiles.granted(act)) return false
-        val external = BookStore.externalCount(act)
-        Diag.log(
-            act, "shelf",
-            "нет доступа ко всем файлам — записи без файлов не проверяю (внешних книг на полке $external)"
-        )
-        if (external > 0 && !accessMissingTold) {
-            accessMissingTold = true
-            val msg = plurals(R.plurals.all_files_hidden_books, external)
-            toast(msg)
-            binding.tvTitle.showStatus(msg)
-            // 24.10.2026, просьба Сержа («мне нужно, чтобы приложение само зашло,
-            // куда нужно, а я просто нажал „разрешить“»): не только говорим, но и
-            // открываем системный экран доступа. Пауза — чтобы объявление успело
-            // начаться: экран настроек забирает звук, и слова обрезались бы.
-            // Один раз за запуск (признак accessMissingTold выше), иначе человек,
-            // вернувшийся без доступа, попадал бы туда снова и снова.
-            binding.tvTitle.postDelayed({
-                if (!act.isFinishing && !act.isDestroyed) AllFiles.openSettings(act)
-            }, 1200)
-        }
-        return true
-    }
 
     /**
      * Убрать с полки записи, за которыми нет файла. Работает в фоне вместе со
@@ -2195,7 +2151,7 @@ class LibraryActivity(private val act: SectionActivity) {
         // там это можно сказать вслух, а мы здесь в фоне.
         val all = BookStore.all(act)
         if (all.isEmpty()) return emptyList()
-        val gone = all.filter { BookStore.fileGone(act, it.uri) }
+        val gone = all.filter { BookStore.fileGone(act, it.uri, accessLostIsGone = false) }
         if (gone.isEmpty()) return emptyList()
         if (all.size >= 6 && gone.size * 2 >= all.size) {
             Diag.log(
@@ -2263,12 +2219,7 @@ class LibraryActivity(private val act: SectionActivity) {
      *  их список и, найдя тот же файл заново, переписывает адрес (см. ниже).
      *  В итоге отдаём и число пропущенных по метке «не возвращать при скане»:
      *  без него «добавлено 0» неотличимо от «в папке пусто» (12.10.2026). */
-    private fun scanFolderWithMeta(deadTwins: MutableList<BookRecord>): ScanReport {
-        // 29.10.2026: починка «пустых» строк полки — до всякого скана, потому что
-        // такая запись может быть и единственной, а папка при этом недоступна.
-        fixRecordNames()
-        val treeStr = treeUri() ?: return ScanReport(0, 0)
-        val tree = treeStr.toUri()
+    private fun scanFolderWithMeta(tree: Uri, deadTwins: MutableList<BookRecord>, mainFolder: Boolean): ScanReport {
         val treeDocId = DocumentsContract.getTreeDocumentId(tree)
         val found = ArrayList<Pair<String, String>>() // (documentId, name)
         collectDocuments(tree, treeDocId, found, 0)
@@ -2276,33 +2227,20 @@ class LibraryActivity(private val act: SectionActivity) {
         // «скан не нашёл» или «нашёл и не добавил»: без него жалоба «книги в папке
         // есть, а на полке нет» разбирается только догадками.
         Diag.log(act, "shelf", "скан: в папке книжных файлов ${found.size}")
-        // 29.10.2026, найдено по журналу: разрешение на папку книг у приложения
-        // БЫЛО ОТОЗВАНО системой («Permission Denial: opening provider
-        // ExternalStorageProvider … requires that you obtain access using
-        // ACTION_OPEN_DOCUMENT»). Скан видит НОЛЬ файлов, а полка живёт старыми
-        // записями — отсюда «в папке книг больше, чем на полке».
-        // Если доступ ко всем файлам у приложения есть, читаем папку напрямую с
-        // диска: это не требует разрешения на папку и чинит полку без того, чтобы
-        // Серж заново выбирал папку в системном окне.
-        if (found.isEmpty()) {
-            val tp0 = treeResolver()
-            if (tp0 != null && AllFiles.granted(act)) {
-                Diag.log(
-                    act, "shelf",
-                    "скан: папку через систему не читаю (нет разрешения) — читаю её " +
-                        "напрямую с диска: ${tp0.dir.path}"
-                )
-                return scanByFiles(tp0)
-            }
-            Diag.log(act, "shelf", "скан: папку прочитать не удалось, и доступа ко всем файлам нет")
+        val storage = BookDelete.treePaths(act, tree)
+        if (found.isEmpty() && mainFolder && storage != null && AllFiles.granted(act)) {
+            return scanByFiles(storage)
         }
-        // Папку книг в виде пути и её document id ищем один раз на весь скан:
-        // по ним узнаём, за какой мёртвой записью тот же файл (см. ниже).
-        val tp = treeResolver()
-        val knownPaths = if (tp == null) emptySet() else {
-            BookStore.all(act).mapNotNullTo(HashSet()) { diskPathOf(it.uri, tp) }
-        }
+        val shelf = BookStore.all(act)
+        val byDocument = shelf.mapNotNull { record ->
+            ScanFolders.documentKey(record.uri.toUri())?.let { it to record }
+        }.groupBy({ it.first }, { it.second })
+        val byPath = if (storage == null) emptyMap() else shelf
+            .mapNotNull { r -> diskPathOf(r.uri, storage)?.let { it to r } }
+            .groupBy({ it.first }, { it.second })
+        val tp = storage.takeIf { mainFolder }
         val hidden = prefs.getStringSet(BookDelete.KEY_HIDDEN, null) ?: emptySet()
+        val hiddenDocuments = hidden.mapNotNullTo(HashSet()) { ScanFolders.documentKey(it.toUri()) }
         val hiddenPaths = prefs.getStringSet(BookDelete.KEY_HIDDEN_PATHS, null) ?: emptySet()
         // Сколько раз каждое имя встречается в папке: по имени чиним адрес только
         // когда оно одно на всю папку (см. takeDeadTwin).
@@ -2318,6 +2256,29 @@ class LibraryActivity(private val act: SectionActivity) {
         for ((docId, name) in found) {
             val uri = DocumentsContract.buildDocumentUriUsingTree(tree, docId)
             val u = uri.toString()
+            val path = storage?.let { diskPathOf(u, it) }
+            val key = ScanFolders.documentKey(uri)
+            val duplicates = (byDocument[key].orEmpty() + byPath[path].orEmpty())
+                .distinctBy { it.uri }
+                .filter { it.uri != u }
+            if (u in hidden || key in hiddenDocuments || (path != null && path in hiddenPaths)) {
+                if (BookStore.byUri(act, u) == null) {
+                    skippedHidden++
+                    continue
+                }
+            }
+            // Сохраняем прогресс даже если документ раньше уже добавили по новому адресу.
+            if (BookStore.byUri(act, u) != null) {
+                for (duplicate in duplicates) {
+                    if (requiresFolderAccess(duplicate.uri.toUri()) &&
+                        BookStore.changeUri(act, duplicate.uri, duplicate.copy(uri = u, name = name), mergeExisting = true)
+                    ) {
+                        deadTwins.removeAll { it.uri == duplicate.uri }
+                        BookCache.remove(act, duplicate.uri.toUri())
+                        repaired++
+                    }
+                }
+            }
             val existing = BookStore.byUri(act, u)
             if (existing != null) {
                 // 0.3.26: заголовки из файлов могли сохраниться с битой кодировкой
@@ -2381,8 +2342,20 @@ class LibraryActivity(private val act: SectionActivity) {
             // возвращает: по точному uri и по реальному пути файла (запись могли
             // удалить под другим адресом — msg1347). Число пропущенного считаем:
             // о нём надо сказать вслух (см. scanResultText).
-            if (docHiddenFromScan(u, hidden, hiddenPaths)) {
-                skippedHidden++
+            // Одна книга может встретиться через разные выданные деревья или по старому file://.
+            if (duplicates.isNotEmpty()) {
+                val readable = duplicates.any { duplicate ->
+                    val old = duplicate.uri.toUri()
+                    !requiresFolderAccess(old) && !BookStore.fileGone(act, duplicate.uri)
+                }
+                if (!readable) {
+                    val previous = duplicates.reduce(BookStore::betterForKeep)
+                    if (BookStore.changeUri(act, previous.uri, previous.copy(uri = u, name = name))) {
+                        deadTwins.removeAll { it.uri == previous.uri }
+                        BookCache.remove(act, previous.uri.toUri())
+                        repaired++
+                    }
+                }
                 continue
             }
             // 30.09.2026 (разбор полки): за записью файла нет, а он лежит здесь
@@ -2397,7 +2370,7 @@ class LibraryActivity(private val act: SectionActivity) {
                 relInTree(docId, treeDocId),
                 name,
                 tp,
-                (nameCounts[name.lowercase(Locale.ROOT)] ?: 0) == 1,
+                mainFolder && nameCounts[name.lowercase(Locale.ROOT)] == 1,
             )
             if (twin != null && BookStore.changeUri(act, twin.uri, twin.copy(uri = u, name = name))) {
                 // Разобранный текст лежал под старым адресом — запись осиротела.
@@ -2407,15 +2380,6 @@ class LibraryActivity(private val act: SectionActivity) {
                     act, "shelf",
                     "адрес книги починен (${uriTail(twin.uri)} → ${uriTail(u)}): ${twin.name}"
                 )
-                continue
-            }
-            // msg1345/1346: файл уже есть в библиотеке по file://-адресу (скачан
-            // из каталога в эту же папку) — content://-копия скана не нужна.
-            // Прячем документ, чтобы скан больше его не встречал, и не добавляем.
-            val path = tp?.let { diskPathOf(u, it) }
-            if (path != null && path in knownPaths) {
-                hideFromScan(u)
-                Diag.log(act, "lib", "книга уже есть по другому адресу, скан пропустил: $name")
                 continue
             }
             newBooks.add(scanRecord(uri, name))
@@ -2435,6 +2399,7 @@ class LibraryActivity(private val act: SectionActivity) {
         // убрать»): уборка идёт и на пути через системную папку — чтобы работала
         // и без «Доступа ко всем файлам». Идём по дереву тем же запросом, что и
         // скан, и удаляем папки, где не осталось ни файлов, ни подпапок.
+        if (!mainFolder) return ScanReport(added, skippedHidden)
         val dirs = runCatching { BookDelete.sweepEmptyDirsSaf(act, tree, treeDocId) }
             .getOrElse { e ->
                 Diag.log(act, "shelf", "уборка пустых папок через систему не вышла: ${e.message}")
@@ -2653,46 +2618,32 @@ class LibraryActivity(private val act: SectionActivity) {
         return ScanReport(added, skippedHidden)
     }
 
-    /** ДОПОЛНИТЕЛЬНЫЕ ПАПКИ ДЛЯ СКАНИРОВАНИЯ (20.11.2026, просьба Сержа):
-     *  книги, лежащие в двух-трёх постоянных местах, должны появляться на полке
-     *  сами, а не «добавить всё» из менеджера каждый раз.
-     *
-     *  Папки хранятся ПУТЯМИ НА ДИСКЕ ([ScanFolders]) и читаются напрямую —
-     *  значит нужен «Доступ ко всем файлам»; без него говорим это в журнале и
-     *  не сканируем молча. Те же правила, что у скана главной папки: только
-     *  книжные расширения ([supportedFileName] — одна функция на всех), метка
-     *  «не возвращать при скане» уважается, глубина та же ([MAX_SCAN_DEPTH]). */
-    private fun scanExtraFolders(): ScanReport {
-        val folders = ScanFolders.list(act)
-        if (folders.isEmpty()) return ScanReport(0, 0)
-        if (!AllFiles.granted(act)) {
-            Diag.log(
-                act, "shelf",
-                "папок для сканирования добавлено ${folders.size}, но доступа ко всем " +
-                    "файлам нет — дополнительные папки не сканирую",
-            )
-            return ScanReport(0, 0)
-        }
-        // Пути всех записей полки ОДНИМ проходом: доп. папка может лежать
-        // внутри папки книг, и тот же файл уже стоит под SAF-адресом.
-        val tp = BookDelete.treeResolver(act)
-        val knownPaths = HashSet<String>()
-        for (r in BookStore.all(act)) {
-            val p = if (r.uri.startsWith("file://")) {
-                runCatching { File(r.uri.toUri().path ?: "").canonicalPath }.getOrNull()
-            } else {
-                tp?.let { BookDelete.diskPathOf(r.uri, it) }
+    private fun scanExtraFolders(deadTwins: MutableList<BookRecord>): ScanReport {
+        val main = treeUri()
+        val folders = ScanFolders.list(act).filter { it != main && !ScanFolders.needsSelection(act, it) }
+        val legacyPaths = if (AllFiles.granted(act)) {
+            val tp = treeResolver()
+            BookStore.all(act).mapNotNullTo(HashSet()) { record ->
+                val uri = record.uri.toUri()
+                if (uri.scheme == "file") uri.path?.let { runCatching { File(it).canonicalPath }.getOrNull() }
+                else tp?.let { diskPathOf(record.uri, it) }
             }
-            if (p != null) knownPaths.add(p)
+        } else {
+            HashSet()
         }
         var added = 0
         var hidden = 0
-        for (path in folders) {
-            // knownPaths пополняется прямо в обходе (scanFilesUnder): соседняя
-            // доп. папка не должна завести тот же файл вторым адресом.
-            val r = scanFilesUnder(File(path), "«${ScanFolders.name(path)}»", knownPaths)
-            added += r.added
-            hidden += r.skippedHidden
+        for (folder in folders) {
+            val report = runCatching {
+                val tree = ScanFolders.tree(folder)
+                if (tree != null) scanFolderWithMeta(tree, deadTwins, mainFolder = false)
+                else scanFilesUnder(File(folder), "«${ScanFolders.name(folder)}»", legacyPaths)
+            }.getOrElse {
+                Diag.log(act, "shelf", "дополнительная папка не просканирована: ${it.message}")
+                ScanReport(0, 0)
+            }
+            added += report.added
+            hidden += report.skippedHidden
         }
         return ScanReport(added, hidden)
     }
@@ -2827,22 +2778,19 @@ class LibraryActivity(private val act: SectionActivity) {
             )
             return
         }
-        val tree = treeUri()?.let { it.toUri() }
+        val folders = (listOfNotNull(treeUri()) + ScanFolders.list(act)).mapNotNull(ScanFolders::tree)
+        val durable = folders.firstNotNullOfOrNull { folder ->
+            if (AllFiles.hasFolderAccess(act, folder)) LibraryImport.throughTree(uri, folder) else null
+        }
+        if (durable != null) {
+            addAndOpen(durable, name)
+            return
+        }
         // Книга уже в библиотеке (в папке книг или в памяти приложения) — читаем
         // её на месте: копировать нечего.
-        if (LibraryImport.inside(act, uri, tree)) {
-            // 07.11.2026 (журнал тестера): «на месте» — не значит «по чужой
-            // ссылке». Проводник присылает обычный content://…/document/…, а он
-            // живёт до перезапуска; в записи оставался именно он, и потом полка
-            // говорила «файла нет». Переписываем на адрес через наше дерево —
-            // файл тот же, грант наш и постоянный. Не вышло — забираем копию:
-            // копия лучше мёртвой записи.
-            val durable = tree?.let { LibraryImport.throughTree(uri, it) } ?: uri
-            if (durable == uri && uri.scheme == "content" && tree != null) {
-                startImport(uri, name)
-                return
-            }
-            addAndOpen(durable, name)
+        val legacyTree = treeUri()?.toUri()?.takeIf { AllFiles.granted(act) }
+        if (uri.scheme == "file" && LibraryImport.inside(act, uri, legacyTree)) {
+            addAndOpen(uri, name)
             return
         }
         // Книга снаружи (чужой проводник, Telegram, письмо). 30.09.2026, просьба
@@ -2852,7 +2800,7 @@ class LibraryActivity(private val act: SectionActivity) {
         // Забираем копию в папку книг.
         val clean = LibraryImport.cleanName(name)
         val same = BookStore.all(act).firstOrNull { it.name.equals(clean, ignoreCase = true) }
-        if (same != null && BookStore.openable(act, same.uri)) {
+        if (same != null && lastBookReadable(same.uri)) {
             toast(getString(R.string.already_in_library))
             openReader(same)
             return
@@ -2860,7 +2808,7 @@ class LibraryActivity(private val act: SectionActivity) {
         startImport(uri, name)
     }
 
-    /** Копирование снаружи: в папку книг; не вышло и нужен доступ — просим его. */
+    /** Копирование снаружи: в папку книг с запасным сохранением внутри приложения. */
     private fun startImport(uri: Uri, name: String) {
         if (importBusy) return
         importBusy = true
@@ -2871,19 +2819,8 @@ class LibraryActivity(private val act: SectionActivity) {
             act.runOnUiThread {
                 importBusy = false
                 val placed = res.getOrNull()
-                if (placed != null) {
-                    addAndOpen(placed.uri, placed.name)
-                    return@runOnUiThread
-                }
-                val needAccess = res.exceptionOrNull() is LibraryImport.NeedAccess
-                if (needAccess) {
-                    // Папку книг без «Доступа ко всем файлам» не записать: просим
-                    // доступ и повторяем копирование, когда человек вернётся.
-                    pendingImport = uri to name
-                    AllFiles.ask(act, getString(R.string.all_files_copy_explain))
-                } else {
-                    startInternalImport(uri, name)
-                }
+                if (placed == null) startInternalImport(uri, name)
+                else addAndOpen(placed.uri, placed.name)
             }
         }.start()
     }
@@ -2940,6 +2877,15 @@ class LibraryActivity(private val act: SectionActivity) {
     }
 
     private fun openReader(rec: BookRecord) {
+        if (requiresFolderAccess(rec.uri.toUri())) {
+            MaterialAlertDialogBuilder(act)
+                .setTitle(R.string.folder_lost_title)
+                .setMessage(getString(R.string.book_file_no_access, rec.displayTitle))
+                .setPositiveButton(R.string.folder_repick_btn) { _, _ -> chooseBrowseFolder() }
+                .setNegativeButton(R.string.all_files_later, null)
+                .show()
+            return
+        }
         // Файла нет — в читалку не пускаем: раньше человек попадал на непонятную
         // ошибку внутри (жалоба Сержа 12.10.2026). Проверка та же, что у кнопки
         // «Продолжить» (BookStore.openable): file:// — файл на месте, content:// —
@@ -3077,11 +3023,9 @@ class LibraryActivity(private val act: SectionActivity) {
         // что она лежит только в ClipData. Раньше мы в этом случае молча
         // выходили, и дальше холодный старт сам открывал последнюю книгу: человек
         // нажал на файл, а получил книгу — и ни слова о том, что файл не забрали.
-        val uri = fileUri(intent)
-        // Внешний запуск гасит авто-открытие последней книги в любом случае: шли
-        // за файлом, а не за продолжением чтения.
+        // Внешний запуск гасит авто-открытие последней книги.
         launchWasExternal = true
-        if (uri == null) {
+        val uri = fileUri(intent) ?: run {
             Diag.log(act, "activity", "файл снаружи не получен: $action")
             toast(getString(R.string.external_no_file))
             return
@@ -3169,8 +3113,7 @@ class LibraryActivity(private val act: SectionActivity) {
             val provider = "$packageName.fileprovider"
             val out = runCatching {
                 androidx.core.content.FileProvider.getUriForFile(act, provider, f)
-            }.getOrNull() ?: shareCopy(f, provider)
-            if (out == null) {
+            }.getOrNull() ?: shareCopy(f, provider) ?: run {
                 Diag.log(act, "share", "поделиться не вышло: ${f.absolutePath}")
                 toast(getString(R.string.book_share_failed))
                 return
@@ -3547,7 +3490,7 @@ class LibraryActivity(private val act: SectionActivity) {
             .setTitle(titleRes)
             .setMessage(messageRes)
             .setPositiveButton(R.string.folder_repick_btn) { _, _ ->
-                act.openTreePicker { uri -> if (uri != null) onFolderPicked(uri) }
+                chooseBooksFolder()
             }
             .setNegativeButton(getString(R.string.dialog_cancel), null)
             .show()
@@ -3614,16 +3557,6 @@ class LibraryActivity(private val act: SectionActivity) {
 
     private fun hideFromScan(uriStr: String) = BookDelete.hideFromScan(act, uriStr)
 
-    /** Пропустить ли документ при скане: uri уже в скрытом списке, либо реальный
-     *  путь файла спрятан (книгу удаляли под другим адресом). */
-    private fun docHiddenFromScan(u: String, hiddenUris: Set<String>, hiddenPaths: Set<String>): Boolean {
-        if (u in hiddenUris) return true
-        if (hiddenPaths.isEmpty()) return false
-        val tp = treeResolver() ?: return false
-        val p = diskPathOf(u, tp) ?: return false
-        return p in hiddenPaths
-    }
-
     /** Склейка записей, за которыми один и тот же файл на диске. Группируем по
      *  реальному пути, оставляем самую «ценную» запись ([BookStore.betterForKeep]
      *  — ту, что с прогрессом чтения и sourceUrl), остальные убираем из реестра и
@@ -3675,6 +3608,8 @@ class LibraryActivity(private val act: SectionActivity) {
 
         // internal — экран настроек читает/пишет сортировку и папку в те же prefs.
         internal const val KEY_SORT = "sort"
+        private const val KEY_FOLDER_ACCESS_EXPLAINED = "folder_access_explained"
+        private const val KEY_SCAN_FOLDER_RECOVERY_SHOWN = "scan_folder_recovery_shown"
         internal const val KEY_TREE = "tree_uri"
         internal const val SORT_TITLE = 0
         internal const val SORT_DATE = 1

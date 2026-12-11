@@ -3,6 +3,7 @@ package com.cuber.bookvoice
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDPage
+import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
 import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDOutlineNode
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import com.tom_roush.pdfbox.text.TextPosition
@@ -244,6 +245,8 @@ object PdfParser {
                 runCatching { doc.setAllSecurityToBeRemoved(true) }
             }
             build(doc, n, opts)
+        } catch (_: InvalidPasswordException) {
+            BookDocument(null, null, emptyList(), BookDocument.Unreadable.PDF_ENCRYPTED)
         } catch (_: OutOfMemoryError) {
             // Большой PDF не влез в кучу при разборе (msg2587/2619). Не роняем.
             BookDocument(null, null, emptyList(), BookDocument.Unreadable.PDF_OUT_OF_MEMORY)

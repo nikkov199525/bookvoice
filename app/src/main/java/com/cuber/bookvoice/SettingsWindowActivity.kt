@@ -88,6 +88,10 @@ class SettingsWindowActivity : SectionActivity() {
         // человек окажется в корне и не поймёт, применилось ли вообще.
         restoreState?.let(settings::restoreNavigation)
         restoreState = null
+        if (intent?.getBooleanExtra(EXTRA_SCAN_FOLDERS, false) == true) {
+            intent.removeExtra(EXTRA_SCAN_FOLDERS)
+            settings.showScanFolderSettings()
+        }
     }
 
     override fun resumeSection(arrival: Boolean) {
@@ -118,6 +122,7 @@ class SettingsWindowActivity : SectionActivity() {
     }
 
     companion object {
+        internal const val EXTRA_SCAN_FOLDERS = "open_scan_folders"
         private const val KEY_PICKER = "settings_picker"
         private const val KEY_CALL_REWIND = "settings_call_rewind"
     }

@@ -85,6 +85,13 @@ object QuoteStore {
         all(context).filter { it.uri == uri }
 
     @Synchronized
+    internal fun changeBookUri(context: Context, from: String, to: String) {
+        val current = snapshot(context)
+        if (current.quotes.none { it.uri == from }) return
+        save(context, current, current.quotes.map { if (it.uri == from) it.copy(uri = to) else it })
+    }
+
+    @Synchronized
     fun upsert(context: Context, q: Quote): Boolean {
         val current = snapshot(context)
         return save(context, current, current.quotes.filterNot { it.id == q.id } + q)

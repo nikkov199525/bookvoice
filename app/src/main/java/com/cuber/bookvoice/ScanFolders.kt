@@ -1,31 +1,15 @@
 package com.cuber.bookvoice
 
 import android.content.Context
+import android.net.Uri
+import android.provider.DocumentsContract
 import java.io.File
 import androidx.core.content.edit
+import androidx.core.net.toUri
 
-/**
- * Дополнительные папки для сканирования (20.11.2026, просьба Сержа).
- *
- * Полка умеет жить по РЕЕСТРУ записей, а книги в него приносит автоскан ОДНОЙ
- * выбранной папки. Если книги лежат в двух-трёх постоянных местах, человек не
- * должен каждый раз лазить в менеджер: он один раз добавляет папку в список, и
- * скан при каждом открытии полки проходит по всем.
- *
- * Дополнительные папки — ОБЫЧНЫЕ ПУТИ НА ДИСКЕ, а не SAF-деревья: их читаем
- * напрямую, ровно так же, как «скан по диску» главной папки. Цена — нужен
- * «Доступ ко всем файлам» (главной папке он не обязателен, у неё есть SAF);
- * без доступа строка в настройках честно говорит об этом и ведёт включывать.
- *
- * Хранится множество канонических путей в prefs «reader», ключ [KEY]. Порядок
- * показа — по имени папки: путь пути рознь только именем и показать человеку
- * «вторую» и «третью» в сколь-нибудь устойчивом порядке важнее, чем ручной
- * порядок, за который никто не просил.
- *
- * Удаление папки из списка НИЧЕГО не удаляет с полки: записи её книг живут,
- * место чтения и закладки при них — просто скан перестает туда заглядывать.
- * (Просьба Сержа от того же дня: «старые книги с полки не убираем».)
- */
+/** Дополнительные папки полки. Старые пути сохраняются до повторного выбора,
+ *  новые записи содержат SAF-адрес с сохранённым разрешением. Удаление папки
+ *  из сканирования оставляет доступ к уже добавленным книгам. */
 object ScanFolders {
 
     const val KEY = "scan_folders"
@@ -38,20 +22,60 @@ object ScanFolders {
         return raw.sortedWith(compareBy({ name(it).lowercase() }, { it.lowercase() }))
     }
 
-    fun name(path: String): String = File(path).name.ifBlank { path }
+    fun tree(value: String): Uri? = value.toUri().takeIf {
+        it.scheme == "content" && DocumentsContract.isTreeUri(it)
+    }
 
-    fun has(c: Context, path: String): Boolean =
-        (prefs(c).getStringSet(KEY, null) ?: emptySet()).contains(path)
+    fun documentKey(uri: Uri): Pair<String, String>? {
+        if (uri.scheme != "content") return null
+        val authority = uri.authority ?: return null
+        val id = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull() ?: return null
+        return authority to id
+    }
 
-    fun add(c: Context, path: String): Boolean {
+    fun name(value: String): String {
+        val uri = tree(value) ?: return File(value).name.ifBlank { value }
+        return runCatching { DocumentsContract.getTreeDocumentId(uri) }.getOrNull()
+            ?.substringAfter(':')?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+            ?: uri.authority.orEmpty()
+    }
+
+    fun needsSelection(c: Context, value: String): Boolean {
+        val tree = tree(value) ?: return !AllFiles.granted(c)
+        return !AllFiles.hasFolderAccess(c, tree)
+    }
+
+    @Synchronized
+    fun add(c: Context, tree: Uri): Boolean =
+        replaceLegacyPaths(c, listOf(tree), addNew = true)
+
+    @Synchronized
+    fun reuseFolderGrants(c: Context) {
+        if (list(c).none { tree(it) == null }) return
+        val grants = c.contentResolver.persistedUriPermissions.filter { it.isReadPermission }.map { it.uri }
+        replaceLegacyPaths(c, grants.filter { tree(it.toString()) != null }, addNew = false)
+    }
+
+    private fun replaceLegacyPaths(c: Context, grants: List<Uri>, addNew: Boolean): Boolean {
         val p = prefs(c)
-        val set = (p.getStringSet(KEY, null) ?: emptySet()).toMutableSet()
-        if (!set.add(path)) return false
-        p.edit { putStringSet(KEY, set) }
-        Diag.log(c, "shelf", "папка для сканирования добавлена: $path")
+        val previous = p.getStringSet(KEY, null).orEmpty()
+        val updated = previous.toMutableSet()
+        for (grant in grants) {
+            if (grant.authority == "com.android.externalstorage.documents") {
+                val path = AllFiles.resolveDir(c, grant)?.path
+                if (path != null && updated.removeAll {
+                        tree(it) == null && runCatching { File(it).canonicalPath }.getOrNull() == path
+                    }
+                ) updated.add(grant.toString())
+            }
+            if (addNew) updated.add(grant.toString())
+        }
+        if (updated == previous) return false
+        p.edit { putStringSet(KEY, updated) }
         return true
     }
 
+    @Synchronized
     fun remove(c: Context, path: String): Boolean {
         val p = prefs(c)
         val set = (p.getStringSet(KEY, null) ?: emptySet()).toMutableSet()

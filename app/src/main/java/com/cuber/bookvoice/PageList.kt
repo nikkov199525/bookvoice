@@ -3,6 +3,7 @@ package com.cuber.bookvoice
 import android.content.Context
 import android.os.Bundle
 import android.util.AttributeSet
+import android.view.MotionEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.recyclerview.widget.RecyclerView
 
@@ -41,6 +42,26 @@ class PageList @JvmOverloads constructor(
 
     /** Страница перевернулась: [dir] = +1 вперёд, -1 назад. */
     var onFlipped: ((Int) -> Unit)? = null
+
+    var handlePageGesture: ((MotionEvent) -> Boolean)? = null
+    private var handlingPageGesture = false
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) handlingPageGesture = false
+        val handled = handlePageGesture?.invoke(event) == true
+        if (handled && !handlingPageGesture) {
+            val cancel = MotionEvent.obtain(event)
+            cancel.action = MotionEvent.ACTION_CANCEL
+            super.dispatchTouchEvent(cancel)
+            cancel.recycle()
+            handlingPageGesture = true
+        }
+        val consumed = handlingPageGesture
+        if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
+            handlingPageGesture = false
+        }
+        return consumed || super.dispatchTouchEvent(event)
+    }
 
     /** Перевернуть страницу. Дальше конца книга не едет — `scrollBy` сам
      *  обрежется, а если сдвига не вышло, читалке это знать безразлично. */

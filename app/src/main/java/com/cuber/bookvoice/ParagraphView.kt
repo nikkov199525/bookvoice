@@ -412,7 +412,7 @@ class ParagraphView @JvmOverloads constructor(
     private var downX = 0f
     private var downY = 0f
 
-    override fun onTouchEvent(event: MotionEvent): Boolean {
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 downX = event.x
@@ -433,7 +433,7 @@ class ParagraphView @JvmOverloads constructor(
                 downY = event.y
             }
         }
-        return super.onTouchEvent(event)
+        return super.dispatchTouchEvent(event)
     }
 
     /** Включён ли обход касанием (диктор ведёт палец по экрану). */

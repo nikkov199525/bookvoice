@@ -10,6 +10,7 @@ import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import androidx.core.content.ContextCompat
+import java.lang.ref.WeakReference
 import android.os.SystemClock
 
 /**
@@ -57,7 +58,7 @@ object FaceDownPause {
     @Volatile
     private var screenOff = false
 
-    private var ctx: Context? = null
+    private var app: WeakReference<Application>? = null
 
     private var registered = false
     private var listening = false
@@ -104,7 +105,7 @@ object FaceDownPause {
     private val sensorListener = object : SensorEventListener {
         override fun onSensorChanged(e: SensorEvent) {
             if (!listening || !screenOff) return
-            val c = ctx ?: return
+            val c = app?.get() ?: return
             val z = e.values[2]
             val now = SystemClock.elapsedRealtime()
 
@@ -144,7 +145,7 @@ object FaceDownPause {
 
     /** Чтение началось. */
     fun start(c: Application) {
-        ctx = c
+        app = WeakReference(c)
         reading = true
         apply()
     }
@@ -157,7 +158,7 @@ object FaceDownPause {
      *  отличаем нашу паузу от чужой по флагу движка: чужая (кнопкой, гарнитурой)
      *  снимает сторожа, наша — остаётся ждать. */
     fun stop(c: Application) {
-        ctx = c
+        app = WeakReference(c)
         reading = false
         apply()
     }
@@ -168,7 +169,7 @@ object FaceDownPause {
     fun sync() = apply()
 
     private fun apply() {
-        val c = ctx ?: return
+        val c = app?.get() ?: return
         val enabled = enabled(c)
         if (!enabled) ReaderEngine.clearFaceDownPause()
         val want = (reading || ReaderEngine.pausedByFaceDown) && enabled
@@ -202,7 +203,7 @@ object FaceDownPause {
     }.getOrDefault(true)
 
     private fun startSensor() {
-        val c = ctx ?: return
+        val c = app?.get() ?: return
         if (listening || !screenOff) return
         if (manager == null) {
             manager = c.getSystemService(Context.SENSOR_SERVICE) as? SensorManager

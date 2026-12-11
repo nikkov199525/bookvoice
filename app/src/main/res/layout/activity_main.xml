@@ -202,6 +202,7 @@
 
             <Button
                 android:id="@+id/btnSearchPrev"
+                style="?android:attr/buttonBarButtonStyle"
                 android:layout_width="0dp"
                 android:layout_height="48dp"
                 android:layout_margin="2dp"
@@ -211,6 +212,7 @@
 
             <Button
                 android:id="@+id/btnSearchNext"
+                style="?android:attr/buttonBarButtonStyle"
                 android:layout_width="0dp"
                 android:layout_height="48dp"
                 android:layout_margin="2dp"
@@ -220,6 +222,7 @@
 
             <Button
                 android:id="@+id/btnSearchClose"
+                style="?android:attr/buttonBarButtonStyle"
                 android:layout_width="0dp"
                 android:layout_height="48dp"
                 android:layout_margin="2dp"
@@ -233,12 +236,11 @@
          контейнере с весом. #54 (msg2643): при открытии панели голоса код прячет
          всех соседей voiceArea и список предложений (enterVoiceFullscreen), и
          панель занимает весь экран. При закрытии список и читалка возвращаются. -->
-    <LinearLayout
+    <FrameLayout
         android:id="@+id/voiceArea"
         android:layout_width="match_parent"
         android:layout_height="0dp"
-        android:layout_weight="1"
-        android:orientation="vertical">
+        android:layout_weight="1">
 
         <!-- Панель «Голос чтения» (#54): в полноэкранном режиме voicePanel и её
              скролл получают вес 1 (enterVoiceFullscreen) и занимают весь экран —
@@ -249,7 +251,7 @@
         <LinearLayout
             android:id="@+id/voicePanel"
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
+        android:layout_height="match_parent"
         android:background="?attr/bvPanel"
         android:orientation="vertical"
         android:paddingStart="4dp"
@@ -314,13 +316,12 @@
         <com.cuber.bookvoice.PageList
             android:id="@+id/sentenceList"
             android:layout_width="match_parent"
-            android:layout_height="0dp"
-            android:layout_weight="1"
+            android:layout_height="match_parent"
             android:clipToPadding="false"
             android:paddingStart="12dp"
             android:paddingEnd="12dp"
             android:scrollbars="vertical" />
-    </LinearLayout>
+    </FrameLayout>
 
     <TextView
         android:id="@+id/tvPosition"
@@ -404,6 +405,7 @@
 
         <Button
             android:id="@+id/btnPrevChapter"
+            style="?android:attr/buttonBarButtonStyle"
             android:layout_width="0dp"
             android:layout_height="48dp"
             android:layout_margin="4dp"
@@ -416,6 +418,7 @@
 
         <Button
             android:id="@+id/btnNextChapter"
+            style="?android:attr/buttonBarButtonStyle"
             android:layout_width="0dp"
             android:layout_height="48dp"
             android:layout_margin="4dp"
@@ -445,6 +448,7 @@
 
         <Button
             android:id="@+id/btnQuick0"
+            style="?android:attr/buttonBarButtonStyle"
             android:layout_width="0dp"
             android:layout_height="52dp"
             android:layout_margin="2dp"
@@ -454,6 +458,7 @@
 
         <Button
             android:id="@+id/btnQuick1"
+            style="?android:attr/buttonBarButtonStyle"
             android:layout_width="0dp"
             android:layout_height="52dp"
             android:layout_margin="2dp"
@@ -463,6 +468,7 @@
 
         <Button
             android:id="@+id/btnQuick2"
+            style="?android:attr/buttonBarButtonStyle"
             android:layout_width="0dp"
             android:layout_height="52dp"
             android:layout_margin="2dp"
@@ -472,6 +478,7 @@
 
         <Button
             android:id="@+id/btnQuick3"
+            style="?android:attr/buttonBarButtonStyle"
             android:layout_width="0dp"
             android:layout_height="52dp"
             android:layout_margin="2dp"
@@ -481,6 +488,7 @@
 
         <Button
             android:id="@+id/btnQuick4"
+            style="?android:attr/buttonBarButtonStyle"
             android:layout_width="0dp"
             android:layout_height="52dp"
             android:layout_margin="2dp"
@@ -524,6 +532,7 @@
 
         <Button
             android:id="@+id/btnPrevSentence"
+            style="?android:attr/buttonBarButtonStyle"
             android:layout_width="0dp"
             android:layout_height="64dp"
             android:layout_marginStart="4dp"
@@ -545,6 +554,7 @@
 
         <Button
             android:id="@+id/btnPlayPause"
+            style="?android:attr/buttonBarButtonStyle"
             android:layout_width="0dp"
             android:layout_height="72dp"
             android:layout_marginStart="4dp"
@@ -565,6 +575,7 @@
 
         <Button
             android:id="@+id/btnNextSentence"
+            style="?android:attr/buttonBarButtonStyle"
             android:layout_width="0dp"
             android:layout_height="64dp"
             android:layout_marginStart="4dp"

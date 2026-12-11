@@ -74,6 +74,7 @@ class FileBrowser(
         /** Последняя открытая папка менеджера: путь на диске или document id
          *  дерева — форматы не пересекаются («/…» против «том:путь»). */
         private const val KEY_FOLDER = "files_folder"
+        private const val KEY_FILES_TREE = "files_tree"
         /** Сортировка внутри папки: 0 — по названию, 1 — свежие файлы выше,
          *  2 — старые файлы выше. Папки всегда первыми. */
         private const val KEY_SORT = "files_sort"
@@ -104,7 +105,7 @@ class FileBrowser(
         private const val F_DIR = 5           // подпапка, из которой вышли наверх
     }
 
-    private class Row(
+    private data class Row(
         val kind: Int,
         var title: String,
         var sub: String,
@@ -165,7 +166,9 @@ class FileBrowser(
      *  только что переключился на неё; иначе это фон (скан, сортировка) —
      *  фокус не трогаем. */
     fun refresh(entering: Boolean) {
-        if (entering || !loaded || currentKey == null) onTabEnter()
+        val staleTree = mode == MODE_SAF && tree !in availableTrees()
+        if (staleTree) start()
+        else if (entering || !loaded || currentKey == null) onTabEnter()
         else enter(currentKey, F_KEEP, announce = false)
     }
 
@@ -174,12 +177,42 @@ class FileBrowser(
         pendingRestart = null
     }
 
+    private fun availableTrees(): List<Uri> =
+        (listOfNotNull(lib.treeUri()) + ScanFolders.list(act))
+            .distinct()
+            .mapNotNull { value ->
+                ScanFolders.tree(value)?.takeUnless { ScanFolders.needsSelection(act, value) }
+            }
+
+    private fun chooseTree() {
+        val trees = availableTrees()
+        val labels = trees.map { ScanFolders.name(it.toString()) }
+        MaterialAlertDialogBuilder(act)
+            .setTitle(R.string.files_menu_folders)
+            .setItems((labels + act.getString(R.string.scan_folders_add)).toTypedArray()) { _, index ->
+                val selected = trees.getOrNull(index)
+                if (selected == null) lib.chooseBrowseFolder() else selectTree(selected)
+            }
+            .show()
+    }
+
+    fun selectTree(tree: Uri) {
+        prefs.edit {
+            putString(KEY_FILES_TREE, tree.toString())
+            remove(KEY_FOLDER)
+        }
+        start()
+    }
+
     /** Первый показ за окно: определить доступ и войти в запомненную папку. */
     private fun start() {
         val root = if (AllFiles.granted(act)) AllFiles.primaryStorageDirectory(act) else null
+        val trees = availableTrees()
+        val savedTree = prefs.getString(KEY_FILES_TREE, null)
+        val selected = trees.firstOrNull { it.toString() == savedTree } ?: trees.firstOrNull()
         mode = when {
             root != null -> MODE_DISK
-            lib.treeUri() != null -> MODE_SAF
+            selected != null -> MODE_SAF
             else -> MODE_NONE
         }
         if (root != null) {
@@ -195,23 +228,26 @@ class FileBrowser(
             }
             Diag.log(act, "files", "вкладка «Файлы»: режим диска, входим в ${displayKey(currentKey)}")
         } else if (mode == MODE_SAF) {
-            tree = lib.treeUri()?.let { runCatching { it.toUri() }.getOrNull() }
-            rootKey = tree?.let { runCatching { DocumentsContract.getTreeDocumentId(it) }.getOrNull() }
+            tree = selected
+            rootKey = selected?.let { DocumentsContract.getTreeDocumentId(it) }
             homeKey = rootKey
             val saved = prefs.getString(KEY_FOLDER, null)
             val root = rootKey
             currentKey = if (saved != null && root != null &&
                 (saved == root || saved.startsWith("$root/"))
             ) saved else root
-            Diag.log(act, "files", "вкладка «Файлы»: режим SAF (нет доступа ко всем файлам), корень $rootKey")
+            Diag.log(act, "files", "вкладка «Файлы»: системная папка, корень $rootKey")
         } else {
+            cancelListing()
+            tree = null
+            rootKey = null
+            homeKey = null
             currentKey = null
             loaded = true
-            rows = emptyList()
-            adapter.notifyDataSetChanged()
+            updateRows(emptyList())
             emptyView.text = act.getString(R.string.files_none_mode)
             emptyView.visibility = View.VISIBLE
-            Diag.log(act, "files", "вкладка «Файлы»: ни папки книг, ни доступа ко всем файлам — идти некуда")
+            Diag.log(act, "files", "вкладка «Файлы»: нет выбранной папки")
             return
         }
         enter(currentKey, F_BOOK, announce = false)
@@ -368,8 +404,7 @@ class FileBrowser(
                 }
                 if (myGen != gen || lib.currentFilterMode() != LibraryActivity.FILTER_FILES) return@runOnUiThread
                 if (error != null && currentKey != key) return@runOnUiThread
-                rows = shown
-                adapter.notifyDataSetChanged()
+                updateRows(shown)
                 loaded = true
                 if (error != null) {
                     Diag.log(act, "files", "файлы: $error")
@@ -576,8 +611,7 @@ class FileBrowser(
             F_FIRST -> idx = 0
             // Фоновая перерисовка (досканили, сменили меню): список на месте и
             // фокус на месте — НЕ двигаем ни то, ни другое. Прокрутку держит сам
-            // LinearLayoutManager (notifyDataSetChanged при том же содержимом
-            // якорь не сбрасывает).
+            // LinearLayoutManager (неизменившиеся строки остаются на месте).
             F_KEEP -> return
             F_BOOK, F_BOOK_OR_FIRST -> {
                 idx = findBookRow()
@@ -1255,7 +1289,9 @@ class FileBrowser(
         fun item(label: String, action: () -> Unit) {
             labels.add(label); actions.add(action)
         }
-        item(act.getString(R.string.files_menu_refresh)) { enter(currentKey, F_KEEP, announce = false) }
+        item(act.getString(R.string.files_menu_refresh)) {
+            if (currentKey == null) start() else enter(currentKey, F_KEEP, announce = false)
+        }
         // 23.11.2026 (Серж: вид «список/сетка» — одинаковый для всех вкладок):
         // тот же общий диалог, что на полке, прямо отсюда — не сходить же
         // ради переключения с папок. 23.11 (просьба Сержа «чтобы пункт меню
@@ -1264,9 +1300,7 @@ class FileBrowser(
         // остаётся заголовком самого диалога.
         item(act.getString(R.string.lib_menu_view)) { lib.showShelfViewDialog() }
         item(act.getString(R.string.files_menu_system)) { lib.openSystemFileViaBrowser() }
-        if (mode == MODE_SAF) item(act.getString(R.string.files_menu_all)) {
-            AllFiles.ask(act, act.getString(R.string.files_all_explain))
-        }
+        if (mode != MODE_DISK) item(act.getString(R.string.files_menu_folders)) { chooseTree() }
         if (mode == MODE_DISK && homeKey != null) item(act.getString(R.string.files_go_home)) {
             enter(homeKey, F_BOOK_OR_FIRST, announce = true)
         }
@@ -1350,7 +1384,25 @@ class FileBrowser(
     /** Общий вид полки сменился («список» ↔ «сетка»): холдеры карточек
      *  другие, пересоздаём начисто. */
     fun onViewModeChanged() {
-        adapter.notifyDataSetChanged()
+        adapter.notifyItemRangeChanged(0, rows.size)
+    }
+
+    private fun updateRows(newRows: List<Row>) {
+        val previous = rows
+        val diff = androidx.recyclerview.widget.DiffUtil.calculateDiff(
+            object : androidx.recyclerview.widget.DiffUtil.Callback() {
+                override fun getOldListSize() = previous.size
+                override fun getNewListSize() = newRows.size
+                override fun areItemsTheSame(old: Int, new: Int): Boolean {
+                    val a = previous[old]
+                    val b = newRows[new]
+                    return a.kind == b.kind && a.key == b.key && a.uri == b.uri
+                }
+                override fun areContentsTheSame(old: Int, new: Int) = previous[old] == newRows[new]
+            }
+        )
+        rows = newRows
+        diff.dispatchUpdatesTo(adapter)
     }
 
     private inner class RowsAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {

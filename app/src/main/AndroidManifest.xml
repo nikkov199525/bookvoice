@@ -24,7 +24,6 @@
          оно вынимает приложение из Doze. Тестеры на Poco и realme: с
          заблокированным экраном движок синтеза молчал по 12–15 с, и чтение
          вставало. Спрашиваем ровно один раз, кнопкой в настройках. -->
-    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <!-- Foreground-медиа-сервис: без этого набора прав Android уронит
          сервис на старте (SecurityException на startForeground). -->
@@ -57,24 +56,14 @@
          уходит на прежний системный путь и продолжает работать. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
-    <!-- msg1170/1172: «Доступ ко всем файлам». Нужен для ЖЕЛЕЗНОЙ записи копий
-         и скачиваний в любую выбранную папку: MixPlorer и часть других
-         проводников отдают SAF-tree, но их provider не умеет createDocument —
-         обычная запись туда падает. С этим разрешением пишем реальным путём
-         (/storage/…), как сам проводник. Просится один раз на Android 11+,
-         когда выбрана такая папка (AllFiles.kt). На Google Play это разрешение
-         ограничено, но BookVoice ставится напрямую — ок. -->
-    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
-    <!-- 06.12.2026: разрешения на хранилище для Android 7–10. Без них прямой
-         доступ к папке книг (запасная запись, скан по папкам, удаление по пути)
-         упирается в отказ доступа, хотя код считал, что доступ есть. С Android 11
-         их место занимает MANAGE_EXTERNAL_STORAGE, поэтому maxSdkVersion. -->
+    <!-- Совместимость с прямыми путями Android 7–9. Начиная с Android 10
+         полка получает доступ к каждой папке через системный выбор. -->
     <uses-permission
         android:name="android.permission.READ_EXTERNAL_STORAGE"
-        android:maxSdkVersion="29" />
+        android:maxSdkVersion="28" />
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
-        android:maxSdkVersion="29" />
+        android:maxSdkVersion="28" />
 
     <!-- Android 11+ скрывает от приложения чужие TTS-движки, если явно
          не объявить видимость этого сервиса. Без этого списка движков
@@ -96,7 +85,6 @@
         android:allowBackup="true"
         android:fullBackupContent="@xml/backup_rules"
         android:dataExtractionRules="@xml/data_extraction_rules"
-        android:enableOnBackInvokedCallback="true"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:largeHeap="true"

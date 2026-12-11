@@ -1,5 +1,10 @@
 package com.cuber.bookvoice
 
+import android.net.Uri
+import android.view.MotionEvent
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+
 /** Окно «Библиотека» — дом приложения (редизайн msg1676+). Корень задачи:
  *  launcher и «Открыть с помощью» (msg748), как раньше хост TabsActivity.
  *
@@ -11,6 +16,31 @@ package com.cuber.bookvoice
 class LibraryWindowActivity : SectionActivity() {
 
     private val library = LibraryActivity(this)
+
+    private val booksFolderPicker = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri -> if (uri != null) library.onFolderPicked(uri) }
+    private val scanFolderPicker = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri -> if (uri != null) library.onBrowseFolderPicked(uri) }
+
+    internal fun chooseBooksFolder(initial: Uri? = null, additional: Boolean = false) {
+        LibraryActivity.suppressNextAutoOpen = true
+        try {
+            (if (additional) scanFolderPicker else booksFolderPicker).launch(initial)
+        } catch (_: android.content.ActivityNotFoundException) {
+            Toast.makeText(this, R.string.settings_picker_unavailable, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (!library.handleFilterSwipe(event)) return super.dispatchTouchEvent(event)
+        val cancel = MotionEvent.obtain(event)
+        cancel.action = MotionEvent.ACTION_CANCEL
+        super.dispatchTouchEvent(cancel)
+        cancel.recycle()
+        return true
+    }
 
     override fun buildSection(intent: android.content.Intent?) {
         // msg1739: имя окна-дома = «Библиотека», а не label приложения. При

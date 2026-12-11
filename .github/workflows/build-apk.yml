@@ -81,25 +81,18 @@ jobs:
         run: |
           SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
-          "$SDKMANAGER" "platforms;android-36" "build-tools;36.0.0"
+          "$SDKMANAGER" "platforms;android-37.0" "build-tools;36.1.0"
 
-      - name: Gradle 9.1
-        # AGP 9 требует Gradle >= 9.1. Wrapper в репо остаётся 8.9 (правка
-        # gradle-wrapper.properties заблокирована политикой контейнера) —
-        # поэтому ставим нужную версию здесь и зовём `gradle` напрямую.
+      - name: Gradle Wrapper
         uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '9.1.0'
 
       - name: Сборка
         # BV_DEBUG_KEYSTORE приходит из шага выше через GITHUB_ENV, и только
         # когда ключ действительно есть.
         run: |
-          # В gradle.properties лимиты JVM ужаты под локальный контейнер
-          # (~1.5 GB RAM) — на раннере от них Metaspace OOM. Поднимаем только
-          # для CI: у ubuntu-latest памяти достаточно.
+          # На раннере выделяем больше памяти для сборки.
           sed -i 's|^org.gradle.jvmargs=.*|org.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8|' gradle.properties
-          gradle --no-daemon :app:assembleDebug
+          bash ./gradlew --no-daemon :app:assembleDebug
 
       - name: Версия из тега
         id: ver

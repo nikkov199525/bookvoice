@@ -168,15 +168,9 @@ object SleepGuard {
         return sb.toString()
     }
 
-    /** Системный запрос «не ограничивать батарею». true — открылось окно
-     *  запроса, false — открыли общий список «Оптимизация батареи» (часть
-     *  прошивок окна запроса не поддерживает, там BookVoice надо найти руками). */
-    fun requestIgnoreBattery(c: Context): Boolean {
-        val pkg = "package:${c.packageName}".toUri()
-        val asked = start(c, Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, pkg))
-        if (!asked) start(c, Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-        return asked
-    }
+    /** Системный список приложений с настройками оптимизации батареи. */
+    fun openBatterySettings(c: Context): Boolean =
+        start(c, Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
 
     /** Прошивочные экраны «Автозапуск». Порядок — от частого к редкому; первый,
      *  который система приняла, и открываем. */

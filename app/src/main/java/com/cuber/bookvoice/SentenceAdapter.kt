@@ -84,13 +84,16 @@ class SentenceAdapter(
     fun setFontSp(sp: Int) {
         if (sp == fontSp) return
         fontSp = sp
-        notifyDataSetChanged()
+        notifyItemRangeChanged(0, rows.size)
     }
 
     /** Перекрасить подсветку (30.10.2026): цвет читаемой фразы выбирают в
      *  настройках, а звать надо у открытой книги — иначе новый цвет появился бы
      *  только после перезахода в книгу. */
-    fun refreshHighlight() = notifyDataSetChanged()
+    fun refreshHighlight() {
+        val row = currentRow()
+        if (row >= 0) repaint(row)
+    }
 
     /** С какой строки ленты начинается глава; размер — число глав. */
     private var rowStart = IntArray(0)
@@ -117,7 +120,7 @@ class SentenceAdapter(
      *  Абзац — предложения от [Sentence.paragraphStart] до следующего начала
      *  абзаца: границы расставил парсер (TextSplit.fromParagraphs). */
     fun submitBook(chapters: List<Chapter>) {
-        rows.clear()
+        clear()
         rowStart = IntArray(chapters.size)
         for (ch in chapters.indices) {
             rowStart[ch] = rows.size
@@ -139,8 +142,7 @@ class SentenceAdapter(
                 s = e
             }
         }
-        resetState()
-        notifyDataSetChanged()
+        if (rows.isNotEmpty()) notifyItemRangeInserted(0, rows.size)
     }
 
     /** Абзац: предложения сшиваются в один текст, их границы запоминаем. */
@@ -166,11 +168,11 @@ class SentenceAdapter(
     }
 
     fun clear() {
-        if (rows.isEmpty()) return
+        val removed = rows.size
         rows.clear()
         rowStart = IntArray(0)
         resetState()
-        notifyDataSetChanged()
+        if (removed > 0) notifyItemRangeRemoved(0, removed)
     }
 
     /** Сколько глав и строк знает лента — для журнала (0.4.79). Нужно, чтобы
@@ -251,18 +253,40 @@ class SentenceAdapter(
     /** Подсветить отмеченный кусок целиком (границы — включительно). */
     fun setSelectionRange(from: Pair<Int, Int>?, to: Pair<Int, Int>?) {
         if (selFrom == from && selTo == to) return
+        val old = selectionRows()
         selFrom = from
         selTo = to
-        notifyDataSetChanged()
+        val new = selectionRows()
+        if (!old.isEmpty() && !new.isEmpty() && old.first <= new.last && new.first <= old.last) {
+            repaintSelection(minOf(old.first, new.first)..maxOf(old.last, new.last))
+        } else {
+            repaintSelection(old)
+            repaintSelection(new)
+        }
     }
 
     fun clearSelection() {
         if (anchorChapter == -1 && selFrom == null && selTo == null) return
+        val old = selectionRows()
+        val anchor = anchorRow()
         anchorChapter = -1
         anchorSentence = -1
         selFrom = null
         selTo = null
-        notifyDataSetChanged()
+        repaintSelection(old)
+        if (anchor >= 0 && anchor !in old) repaint(anchor)
+    }
+
+    private fun selectionRows(): IntRange {
+        val from = selFrom ?: return IntRange.EMPTY
+        val to = selTo ?: return IntRange.EMPTY
+        val start = flatOf(from.first, from.second)
+        val end = flatOf(to.first, to.second)
+        return if (start >= 0 && end >= start) start..end else IntRange.EMPTY
+    }
+
+    private fun repaintSelection(range: IntRange) {
+        if (!range.isEmpty()) notifyItemRangeChanged(range.first, range.last - range.first + 1)
     }
 
     /** Отметить читаемое предложение.

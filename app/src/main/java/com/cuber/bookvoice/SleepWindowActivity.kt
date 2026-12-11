@@ -2,6 +2,7 @@ package com.cuber.bookvoice
 
 import android.content.Intent
 import android.os.Build
+import android.view.View
 import android.view.ViewGroup
 import android.widget.TextView
 import com.cuber.bookvoice.databinding.ActivitySleepBinding
@@ -120,7 +121,9 @@ class SleepWindowActivity : RowsActivity() {
         // Ответ последнего действия — ПЕРВОЙ строкой после вступления: возврат из
         // системного окна начинается с него.
         lastResult?.let {
-            resultRow = addRow(it, null, strong = true)
+            resultRow = addRow(it, null, strong = true).apply {
+                accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            }
         }
 
         // Состояние: две независимые двери, обе проверяются у системы на месте
@@ -245,22 +248,19 @@ class SleepWindowActivity : RowsActivity() {
         }
     }
 
-    /** Системный запрос «не ограничивать батарею». Уже разрешено — говорим об
-     *  этом и никуда не уходим: окна запроса система в этом случае не покажет, и
-     *  нажатие выглядело бы немым. */
+    /** Открыть список оптимизации батареи, если BookVoice ещё ограничен. */
     private fun askBattery() {
         if (SleepGuard.ignoringBattery(this)) {
             lastResult = getString(R.string.settings_bg_already)
             Diag.log(this, "power", "«Не засыпать»: работа в фоне уже разрешена")
         } else {
-            val asked = SleepGuard.requestIgnoreBattery(this)
+            val opened = SleepGuard.openBatterySettings(this)
             lastResult = getString(
-                if (asked) R.string.sleep_ask_result else R.string.sleep_ask_result_list
+                if (opened) R.string.sleep_ask_result_list else R.string.sleep_ask_unavailable
             )
             Diag.log(
                 this, "power",
-                "«Не засыпать»: запрошено разрешение работать в фоне " +
-                    "(${if (asked) "окно запроса" else "общий список"})"
+                "«Не засыпать»: список оптимизации батареи, открыт=$opened"
             )
         }
         buildContent()

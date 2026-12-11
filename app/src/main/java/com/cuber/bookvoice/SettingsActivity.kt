@@ -276,6 +276,11 @@ class SettingsActivity(private val act: SettingsWindowActivity) {
      *  Activity): зовём act.openTreePicker. */
     private fun openFolderPicker() = act.pick(SettingsPicker.BOOK_FOLDER)
 
+    internal fun showScanFolderSettings() {
+        openGroup(Group.LIBRARY, announce = false)
+        openScanFoldersDialog()
+    }
+
     // ——— Дополнительные папки для сканирования (20.11.2026, просьба Сержа) ———
 
     /** Список «сверху вниз» без посредников: первой строкой «Добавить папку…»,
@@ -285,46 +290,44 @@ class SettingsActivity(private val act: SettingsWindowActivity) {
         val folders = ScanFolders.list(act)
         val labels = ArrayList<String>()
         labels.add(getString(R.string.scan_folders_add))
-        for (p in folders) labels.add(ScanFolders.name(p))
+        for (folder in folders) {
+            val name = ScanFolders.name(folder)
+            labels.add(if (ScanFolders.needsSelection(act, folder)) getString(R.string.scan_folder_reselect, name) else name)
+        }
         MaterialAlertDialogBuilder(act)
             .setTitle(R.string.scan_folders_title)
             .setItems(labels.toTypedArray()) { _, which ->
-                if (which == 0) addScanFolder() else confirmRemoveScanFolder(folders[which - 1])
+                if (which == 0) act.pick(SettingsPicker.SCAN_FOLDER)
+                else showScanFolderActions(folders[which - 1])
             }
             .show()
     }
 
-    /** Добавление — обычным системным выбором папки, но в списке держим ПУТЬ на
-     *  диске: дополнительные папки читаются файлами (как «скан по диску» главной),
-     *  поэтому без «Доступа ко всем файлам» они бессмысленны — сначала туда. */
-    private fun addScanFolder() {
-        if (!AllFiles.granted(act)) {
-            AllFiles.ask(act, getString(R.string.scan_folders_need_access))
-            return
-        }
-        act.pick(SettingsPicker.SCAN_FOLDER)
-    }
-
     private fun onScanFolderPicked(uri: Uri) {
-        val dir = runCatching { AllFiles.resolveDir(act, uri) }.getOrNull()
-        if (dir == null) {
-            toast(getString(R.string.scan_folders_not_disk))
-            return
-        }
-        val path = runCatching { dir.canonicalPath }.getOrNull() ?: dir.path
-        val main = runCatching {
-            BookDelete.treeResolver(act)?.dir?.let { File(it.path).canonicalPath }
-        }.getOrNull()
-        if (path == main) {
+        if (uri.toString() == treeUri()) {
             toast(getString(R.string.scan_folders_is_main))
             return
         }
-        if (!ScanFolders.add(act, path)) {
-            toast(getString(R.string.scan_folders_dup))
-        } else {
-            toast(getString(R.string.scan_folders_added, ScanFolders.name(path)))
+        if (!AllFiles.persistFolder(act, uri, write = true) && !AllFiles.persistFolder(act, uri, write = false)) {
+            toast(getString(R.string.settings_folder_grant_error))
+            return
         }
+        ScanFolders.add(act, uri)
+        toast(getString(R.string.scan_folders_added, ScanFolders.name(uri.toString())))
         refreshRows()
+    }
+
+    private fun showScanFolderActions(folder: String) {
+        if (!ScanFolders.needsSelection(act, folder)) {
+            confirmRemoveScanFolder(folder)
+            return
+        }
+        MaterialAlertDialogBuilder(act)
+            .setTitle(ScanFolders.name(folder))
+            .setItems(arrayOf(getString(R.string.folder_repick_btn), getString(R.string.scan_folders_remove_ok))) { _, choice ->
+                if (choice == 0) act.pick(SettingsPicker.SCAN_FOLDER) else confirmRemoveScanFolder(folder)
+            }
+            .show()
     }
 
     private fun confirmRemoveScanFolder(path: String) {
@@ -2586,18 +2589,26 @@ class SettingsActivity(private val act: SettingsWindowActivity) {
             )
         )
 
-        val tree = treeUri()
+        val tree = treeUri()?.toUri()
+        val folder = when {
+            tree == null -> getString(R.string.download_folder_unset)
+            !AllFiles.hasFolderAccess(act, tree) && !AllFiles.granted(act) ->
+                getString(R.string.download_folder_reselect, folderLabel(tree))
+            !AllFiles.hasFolderAccess(act, tree, write = true) && !AllFiles.granted(act) ->
+                getString(R.string.download_folder_read_only, folderLabel(tree))
+            else -> folderLabel(tree)
+        }
         folderRow?.text = valueLine(
             getString(R.string.folder_title),
-            if (tree == null) getString(R.string.folder_none) else folderLabel(tree.toUri())
+            folder,
         )
-        allFilesRow?.visibility = if (AllFiles.granted(act)) View.GONE else View.VISIBLE
+        allFilesRow?.visibility =
+            if (AllFiles.supportsLegacyAccess && !AllFiles.granted(act)) View.VISIBLE else View.GONE
         val extraN = ScanFolders.list(act).size
         scanFoldersRow?.text = valueLine(
             getString(R.string.scan_folders_title),
             if (extraN == 0) getString(R.string.scan_folders_none)
             else act.resources.getQuantityString(R.plurals.scan_folders_count, extraN, extraN)
-                + if (!AllFiles.granted(act)) " " + getString(R.string.scan_folders_off) else ""
         )
 
         dlFormatRow?.text = valueLine(
@@ -3131,7 +3142,7 @@ class SettingsActivity(private val act: SettingsWindowActivity) {
     }
 
     private fun onBackupDirPicked(tree: Uri) {
-        if (!persistFolder(tree, write = true) && AllFiles.resolveDir(act, tree) == null) {
+        if (!persistFolder(tree, write = true)) {
             toast(getString(R.string.settings_folder_grant_error))
             return
         }
@@ -3581,7 +3592,7 @@ class SettingsActivity(private val act: SettingsWindowActivity) {
                 if (subsection != Subsection.BACKUP || BackupStore.dirUri(ctx) != tree) return@runOnUiThread
                 when {
                     writable -> toast(getString(R.string.backup_dir_saved))
-                    realDir != null && !canUseReal -> AllFiles.ask(act, getString(R.string.all_files_explain))
+                    AllFiles.supportsLegacyAccess && realDir != null && !canUseReal -> AllFiles.ask(act, getString(R.string.all_files_explain))
                     else -> toast(getString(R.string.backup_dir_unwritable))
                 }
             }
@@ -3726,11 +3737,7 @@ class SettingsActivity(private val act: SettingsWindowActivity) {
         refreshRows()
     }
 
-    private fun persistFolder(tree: Uri, write: Boolean): Boolean {
-        val read = Intent.FLAG_GRANT_READ_URI_PERMISSION
-        val flags = if (write) read or Intent.FLAG_GRANT_WRITE_URI_PERMISSION else read
-        return runCatching { contentResolver.takePersistableUriPermission(tree, flags) }.isSuccess
-    }
+    private fun persistFolder(tree: Uri, write: Boolean): Boolean = AllFiles.persistFolder(act, tree, write)
 
     /** Человеческое имя папки из tree-uri (например "primary:Books" -> "Books"). */
     private fun folderLabel(tree: Uri): String {

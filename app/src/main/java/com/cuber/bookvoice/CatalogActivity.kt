@@ -1121,33 +1121,21 @@ class CatalogActivity(private val act: SectionActivity) {
         if (!s.loadingFirst) fetchFirst(s)
     }
 
-    /**
-     * Строка «Загружаю…» и перенос диктора на неё (08.10.2026).
-     *
-     * Жалоба Сержа: «захожу в жанр, библиотека подгружается, а синтезатор молчит —
-     * я не знаю, что на экране, пока не пощупаю». Причина: прежняя подсказка была
-     * обычной строкой текста. Диктор о новой строке не говорит, пока её не тронешь,
-     * а после очистки списка фокус и вовсе падал неизвестно куда. Поэтому строку
-     * состояния СРАЗУ ставим под фокус диктора — перенос ([TabNav.a11yFocus]) читают
-     * и Jieshuo, и TalkBack, в отличие от простого объявления.
-     *
-     * Пауза 150 мс — чтобы строка успела разложиться: перенос на невидимую цель
-     * [TabNav.a11yFocus] пропускает.
-     */
+    /** После добавления строки в дерево её текст становится живым статусом загрузки. */
     private fun showStatusRow(text: String) {
         val tv = TextView(act).apply {
-            this.text = text
             textSize = 15f
             setTextColor(Palette.DIM)
             setPadding(dp(4), dp(2), dp(4), dp(10))
             isFocusable = true
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
         content().addView(tv, lp())
         statusRow = tv
         Diag.log(act, "opds", "строка загрузки: «$text»")
-        tv.postDelayed({
-            if (statusRow === tv && tv.isShown) TabNav.a11yFocus(tv)
-        }, 150)
+        tv.post {
+            if (statusRow === tv && tv.isShown) tv.text = text
+        }
     }
 
     /**

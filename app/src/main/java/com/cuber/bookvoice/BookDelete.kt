@@ -176,7 +176,7 @@ internal object BookDelete {
     private fun fileMissingNow(context: Context, uriStr: String, uri: Uri?, path: String?): Boolean? {
         // 1. Путь на диске точнее всего — но судить по нему можно, только когда
         //    файлы чужих папок нам видны вообще.
-        if (path != null && (uri?.scheme == "file" || AllFiles.granted(context))) {
+        if (path != null && (AllFiles.granted(context) || !BookStore.externalPath(path))) {
             return !File(path).exists()
         }
         if (uri == null || uri.scheme != "content") return null
@@ -449,6 +449,11 @@ internal object BookDelete {
         val treeStr = prefs(context).getString(LibraryActivity.KEY_TREE, null) ?: return null
         if (!AllFiles.granted(context)) return null
         val tree = runCatching { treeStr.toUri() }.getOrNull() ?: return null
+        return treePaths(context, tree)
+    }
+
+    internal fun treePaths(context: Context, tree: Uri): TreePaths? {
+        if (tree.authority != "com.android.externalstorage.documents" && !AllFiles.granted(context)) return null
         val dir = AllFiles.resolveDir(context, tree) ?: return null
         val docId = runCatching { DocumentsContract.getTreeDocumentId(tree) }.getOrNull()
             ?: return null

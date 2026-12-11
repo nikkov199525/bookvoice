@@ -1,6 +1,7 @@
 package com.cuber.bookvoice
 
 import android.content.Context
+import java.lang.ref.WeakReference
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
@@ -91,7 +92,7 @@ object SilentKeepAlive {
             return
         }
         track = t
-        appCtx = c.applicationContext
+        appCtx = WeakReference(c.applicationContext)
         Diag.log(c, "power", "тихий поток включён (уровень $lvl, амплитуда $amp): звуковой канал не засыпает")
     }
 
@@ -152,7 +153,7 @@ object SilentKeepAlive {
     @Volatile private var voiceHold = false
 
     /** Контекст для строк журнала: подновления идут по таймеру, без аргументов. */
-    private var appCtx: Context? = null
+    private var appCtx: WeakReference<Context>? = null
 
     private var nudgePending = false
     private var nudges = 0
@@ -201,7 +202,7 @@ object SilentKeepAlive {
                 "тихий поток подновлён ($nudges-й раз за чтение): первое место за нами"
             else
                 "тихий поток НЕ подновился: ${res.exceptionOrNull()}"
-            appCtx?.let { Diag.log(it, "power", text) }
+            appCtx?.get()?.let { Diag.log(it, "power", text) }
         }
     }
 

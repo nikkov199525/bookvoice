@@ -75,9 +75,9 @@ class RateSeekBar @JvmOverloads constructor(
     /** Пальцем довели до края — тот же толчок (09.10.2026): кто крутит ползунок
      *  рукой, слышит то же, что и свайпами диктора. Толчок только на ПЕРЕХОДЕ в
      *  край, а не на каждом движении внутри него. */
-    override fun onTouchEvent(event: MotionEvent): Boolean {
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
         val before = progress
-        val handled = super.onTouchEvent(event)
+        val handled = super.dispatchTouchEvent(event)
         if (progress != before) {
             if (progress >= max && before < max) {
                 A11y.scaleEdge(this, where, atBottom = true)

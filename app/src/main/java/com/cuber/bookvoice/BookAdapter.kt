@@ -6,6 +6,7 @@ import android.view.ViewGroup
 import android.widget.ImageView
 import android.widget.TextView
 import androidx.recyclerview.widget.RecyclerView
+import androidx.recyclerview.widget.DiffUtil
 import java.lang.ref.WeakReference
 
 /**
@@ -47,7 +48,7 @@ class BookAdapter(
         set(value) {
             if (field == value) return
             field = value
-            notifyDataSetChanged()
+            notifyItemRangeChanged(0, itemCount)
         }
 
     /** Показывать ли обложки в карточках-сетки. Галочка живёт в настройках
@@ -62,11 +63,22 @@ class BookAdapter(
         }
 
     private val items = ArrayList<BookRecord>()
+    private var metadataMode: Pair<Int, Int>? = null
 
-    fun submit(list: List<BookRecord>) {
+    fun submit(list: List<BookRecord>, filterMode: Int, sortMode: Int) {
+        val mode = filterMode to sortMode
+        val metadataChanged = mode != metadataMode
+        val diff = DiffUtil.calculateDiff(object : DiffUtil.Callback() {
+            override fun getOldListSize() = items.size
+            override fun getNewListSize() = list.size
+            override fun areItemsTheSame(old: Int, new: Int) = items[old].uri == list[new].uri
+            override fun areContentsTheSame(old: Int, new: Int) =
+                !metadataChanged && items[old] == list[new]
+        })
+        metadataMode = mode
         items.clear()
         items.addAll(list)
-        notifyDataSetChanged()
+        diff.dispatchUpdatesTo(this)
     }
 
     /** Обновить записи ПО МЕСТУ: тот же порядок, те же позиции, только свежие

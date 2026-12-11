@@ -1,14 +1,9 @@
 package com.cuber.bookvoice
 
 import android.app.Activity
-import android.content.Context
 import android.graphics.Typeface
-import android.os.Build
 import android.view.View
 import android.view.ViewGroup
-import android.view.accessibility.AccessibilityEvent
-import android.view.accessibility.AccessibilityManager
-import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.TextView
 import androidx.core.view.ViewCompat
 
@@ -16,8 +11,8 @@ import androidx.core.view.ViewCompat
  *
  *  Нижних вкладок больше нет: Библиотека — дом (корневое окно), Каталоги и
  *  Настройки — окна поверх. Этим экранам остались общие приёмы: вкладки-фильтры
- *  полки выглядят и звучат как вкладки (styleTab/tabDesc), перенос
- *  accessibility-фокуса (a11yFocus), фокус на заголовок окна (focusHeader),
+ *  полки выглядят и звучат как вкладки (styleTab/tabDesc), навигация клавиатурой
+ *  (a11yFocus), доступный заголовок окна (focusHeader),
  *  фокус после перерисовки (refocusAfterRebuild) и полный выход (exitApp).
  */
 object TabNav {
@@ -53,51 +48,11 @@ object TabNav {
         return null
     }
 
-    /**
-     * Переместить фокус диктора на элемент [v] — способом, который нынешний
-     * Android считает правильным (переписано 28.09.2026).
-     *
-     * Раньше слали событие TYPE_VIEW_ACCESSIBILITY_FOCUSED руками: публичного
-     * вызова переноса мы не знали, а нода из createAccessibilityNodeInfo падала
-     * (краш 0.3.57) — отсюда и запрет в прежнем комментарии. Правильный вызов —
-     * у самого View: `performAccessibilityAction(ACTION_ACCESSIBILITY_FOCUS)`, он
-     * есть с Android 4.1 и не падает. Им же диктор пользуется, когда сам
-     * переносит фокус.
-     *
-     * Почему это важно: в журнале 28.09.2026 наши переносы по событию
-     * записывались («перенос на Голос»), а диктор молчал — на событие он не
-     * реагировал, а на вызов переноса реагирует (для строки книги он ответил
-     * «true», и фокус встал).
-     *
-     * Событие осталось запасным путём: если вызов не обработан (диктор или вид
-     * его не поддерживают), шлём то же событие, что и раньше. Перенос ровно один:
-     * TalkBack объявляет каждое событие переноса, поэтому «проверил и повторил»
-     * давало тройную озвучку (msg1629/1647).
-     */
+    /** Восстанавливаем клавиатурный фокус. Фокус в режиме касания
+     *  принадлежит службе доступности и не должен перескакивать по таймеру. */
     fun a11yFocus(v: View) {
-        if (!v.isShown) {
-            Diag.log(v.context, "focus", "пропуск переноса: цель не видна (${describe(v)})")
-            return
-        }
-        if (v.isAccessibilityFocused()) {
-            Diag.log(v.context, "focus", "цель уже сфокусирована — перенос не шлю (${describe(v)})")
-            scheduleSettleLog(v)
-            return
-        }
-        interruptSpeech(v)
-        Diag.log(
-            v.context, "focus",
-            "перенос на ${describe(v)} (shown=${v.isShown}, focusable=${v.isFocusable}, " +
-                "a11yFocused=${v.isAccessibilityFocused()})",
-        )
-        val handled = v.performAccessibilityAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null)
-        Diag.log(v.context, "focus", "перенос: вызов переноса ответил $handled")
-        if (!handled) {
-            // Запасной путь для дикторов, которые на вызов не отвечают: то же
-            // событие, каким пользовались до 28.09.2026.
-            v.sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED)
-            Diag.log(v.context, "focus", "перенос: вызов не обработан — послал событие")
-        }
+        if (!v.isShown) return
+        if (!v.isInTouchMode && v.isFocusable) v.requestFocus()
         scheduleSettleLog(v)
     }
 
@@ -146,85 +101,12 @@ object TabNav {
         if (v.isShown) scheduleSettleLog(v)
     }
 
-    /**
-     * Перенос фокуса на строку книги — способом, который нынешний Android считает
-     * правильным (28.09.2026).
-     *
-     * Чем отличается от [a11yFocus]. Там мы шлём событие TYPE_VIEW_ACCESSIBILITY_FOCUSED
-     * руками — так делали, потому что публичного вызова переноса мы не знали, а нода
-     * из createAccessibilityNodeInfo падала (краш 0.3.57). Здесь три вещи:
-     *   1) `View.performAccessibilityAction(ACTION_ACCESSIBILITY_FOCUS)` — публичный
-     *      вызов самого View (есть с Android 4.1), его и просит документация;
-     *   2) на Android 14 и новее строка помечается «начальным фокусом» окна
-     *      (`AccessibilityNodeInfo.setRequestInitialAccessibilityFocus`, публичный с
-     *      API 34): диктор встанет на неё сам, даже если вызов (1) он проигнорирует;
-     *   3) обрыв текущей речи (`AccessibilityManager.interrupt()`), чтобы хвост
-     *      фразы книги не накладывался на объявление полки.
-     *
-     * Событие шлём ровно одно: TalkBack объявляет каждое наше событие, а флаг
-     * `isAccessibilityFocused()` при этом не выставляет (см. msg1629/1647), поэтому
-     * «проверил и повторил» давало тройную озвучку одного и того же.
-     */
+    /** Книга прокручена в видимую область. На клавиатуре продолжаем с неё,
+     *  а при касании оставляем выбор строки скринридеру. */
     fun a11yFocusBook(v: View): Boolean {
-        if (!v.isShown) {
-            Diag.log(v.context, "focus", "перенос на книгу: цель не видна (${describe(v)})")
-            return false
-        }
-        if (v.isAccessibilityFocused()) {
-            Diag.log(v.context, "focus", "перенос на книгу: цель уже в фокусе (${describe(v)})")
-            scheduleSettleLog(v)
-            return true
-        }
-        interruptSpeech(v)
-        Diag.log(
-            v.context, "focus",
-            "перенос на книгу ${describe(v)} (API ${Build.VERSION.SDK_INT}, " +
-                "focusable=${v.isFocusable}, a11yFocused=${v.isAccessibilityFocused()})",
-        )
-        val handled = v.performAccessibilityAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null)
-        Diag.log(v.context, "focus", "перенос на книгу: вызов переноса ответил $handled")
-        // requestFocus здесь НЕ зовём: системный фокус в списке и доступностный — две
-        // разные вещи, и вторая половина дня 28.09.2026 показала, что от лишнего
-        // системного фокуса диктор через полторы секунды уезжает на соседнюю строку
-        // (журнал: цель «Коллекция анекдотов», а через 1.5 с фокус на «Самые свежие
-        // угарные анекдоты»). Вызова переноса диктору достаточно: он ответил true, и
-        // фокус встал на книгу.
-        scheduleSettleLog(v)
-        return handled
-    }
-
-    /**
-     * Пометка «начальный фокус» для [v] — Android 14 и новее.
-     *
-     * НЕ ИСПОЛЬЗУЕТСЯ с 28.09.2026, оставлено как объяснение: пометку снимали через
-     * полторы секунды, а снятие — это изменение узла, на которое диктор реагирует
-     * перечитыванием списка. В журнале ровно через полторы секунды после переноса
-     * фокус оказывался на СОСЕДНЕЙ строке (цель «Коллекция анекдотов», а через 1.5 с
-     * «Самые свежие угарные анекдоты»). Вызова переноса диктору хватает, поэтому
-     * пометка убрана совсем — и лишнего события больше нет.
-     */
-    @Suppress("unused")
-    private fun markInitialFocus(v: View) {
-        if (Build.VERSION.SDK_INT < 34) return
-        val d = object : View.AccessibilityDelegate() {
-            override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
-                super.onInitializeAccessibilityNodeInfo(host, info)
-                info.setRequestInitialAccessibilityFocus(true)
-            }
-        }
-        v.accessibilityDelegate = d
-        v.postDelayed({
-            if (v.accessibilityDelegate === d) v.accessibilityDelegate = null
-        }, 1500)
-    }
-
-    /** Оборвать текущую речь: хвост фразы книги не должен звучать поверх
-     *  объявления полки. Вызов есть с самых первых версий Android. */
-    private fun interruptSpeech(v: View) {
-        runCatching {
-            val am = v.context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
-            am?.interrupt()
-        }
+        if (!v.isShown) return false
+        a11yFocus(v)
+        return true
     }
 
     /** Текущее место accessibility-фокуса в дереве [root] — для наблюдения без
@@ -260,15 +142,7 @@ object TabNav {
         return (parts.joinToString("|") + "#" + Integer.toHexString(v.hashCode())).take(60)
     }
 
-    /** Поставить accessibility-фокус ПОСЛЕ перерисовки экрана. [target] null —
-     *  первый кликабельный в [root]; если [target] не показан/не фокусируем —
-     *  тоже запасной первый.
-     *
-     *  msg1434/1438/1447: когда фокусная строка исчезает при перерисовке
-     *  контента (removeAllViews + rebuild), TalkBack сам роняет фокус куда
-     *  попадёт. Мгновенный requestFocus гонку проигрывает (это и был баг 0.3.55).
-     *  Пауза 350 мс даёт ридеру осесть после перестройки дерева, затем фокус
-     *  ставим явно через [a11yFocus] — и он держится. */
+    /** Восстановить навигацию клавиатурой после пересоздания строк. */
     fun refocusAfterRebuild(root: View, target: View? = null) {
         root.postDelayed({
             var v: View? = target
@@ -298,13 +172,7 @@ object TabNav {
         Diag.log(root.context, "a11y", "имя панели: $title")
     }
 
-    /** msg1666: вход в окно-секцию — фокус ридера на ЗАГОЛОВОК окна. TalkBack
-     *  читает название экрана, и сразу ясно, куда зашёл; где именно потом осядет
-     *  курсор — неважно. Заголовок — стабильный TextView вверху страницы (не в
-     *  списке), поэтому перенос держится, в отличие от борьбы за первый пункт
-     *  контента, которая давала молчаливые прыжки фокуса (msg1652/1662).
-     *  После паузы [delayMs] — чтобы окно показалось и TalkBack отпустил
-     *  нажатый элемент. */
+    /** Заголовок остаётся доступным в обычном порядке обхода. */
     fun focusHeader(v: View, delayMs: Long = 550) {
         if (!v.isFocusable) v.isFocusable = true
         // msg2296 (законы TalkBack): чтобы заголовок был КАНДИДАТОМ на фокус,
@@ -312,19 +180,10 @@ object TabNav {
         // кнопку окна (⋮/Назад), а перенос на «пассивный» текст отклоняет.
         // screenReaderFocusable делает текст полноправной целью (в layout это же
         // стоит атрибутом с первого кадра; здесь — страховка на всех API).
-        ViewCompat.setScreenReaderFocusable(v, true)
+        v.markAccessibilityHeading()
         v.postDelayed({
             if (v.isShown) a11yFocus(v)
         }, delayMs)
-        // msg1629/1647 + лог 0.4.7 (msg2312): НЕ ретраить перенос. TalkBack
-        // объявляет КАЖДОЕ app-событие переноса, но реальный accessibility-фокус
-        // при этом НЕ двигает — флаг isAccessibilityFocused() у заголовка так и
-        // остаётся false. Проверка «не подтверждён → повтор» (0.4.6) озвучивала
-        // заголовок по разу на событие (2-3 дубля, msg2302); на подтверждении
-        // ретрай так же не остановится — флаг не выставляется никогда. Поэтому
-        // ровно ОДНО событие = ровно одно объявление, а где осядет курсор — решает
-        // TalkBack сам (для окон это кнопка ⋮/«Назад», но заголовок озвучен — цели
-        // msg1666 «сразу ясно, куда зашёл» достаточно).
     }
 
     /** Полный выход из приложения (msg1278): гасим службу чтения и закрываем

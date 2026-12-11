@@ -2,6 +2,7 @@ package com.cuber.bookvoice
 
 import android.content.Context
 import android.provider.OpenableColumns
+import androidx.core.content.edit
 import androidx.core.net.toUri
 import org.json.JSONArray
 import org.json.JSONObject
@@ -360,7 +361,7 @@ object BookStore {
      *     (FileNotFoundException — так отвечает и проводник Mixplorer, проверено
      *     28.09.2026). Прочие ошибки и пустой поток считаем «не знаем»: облачная
      *     папка бывает недоступна минуту, а запись хранит место чтения. */
-    fun fileGone(context: Context, uri: String): Boolean {
+    fun fileGone(context: Context, uri: String, accessLostIsGone: Boolean = true): Boolean {
         val u = uri.toUri()
         return when (u.scheme) {
             "file" -> {
@@ -378,6 +379,11 @@ object BookStore {
                 if (f.exists()) false else folderDeleted(path)
             }
             "content" -> try {
+                if (!accessLostIsGone && context.checkUriPermission(
+                        u, android.os.Process.myPid(), android.os.Process.myUid(),
+                        android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                    ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+                ) return false
                 val stream = context.contentResolver.openInputStream(u)
                 if (stream == null) false else {
                     stream.close()
@@ -394,7 +400,7 @@ object BookStore {
                 // оплакивать, а переписать: скан папки считает запись мёртвой
                 // (deadTwins) и находит тот же файл заново, сохраняя место чтения.
                 // «Не знаем» здесь означало бы мёртвую строку на полке навсегда.
-                true
+                accessLostIsGone
             } catch (e: Exception) {
                 // 23.11.2026 (найдено на эмуляторе; жалоба Сержа «удалил файлы
                 // сторонним менеджером — запись не убирается, надо по одной»):
@@ -420,8 +426,11 @@ object BookStore {
      *  «Доступа ко всем файлам» (см. [fileGone]). Внутренние файлы приложения
      *  (/data/user/0/…) видны всегда. Спрашивают и снаружи (MainActivity
      *  отличает «файла нет» от «файл есть, а читать нечем»). */
-    fun externalPath(path: String): Boolean =
-        path.startsWith("/storage/") || path.startsWith("/sdcard") || path.startsWith("/mnt/")
+    fun externalPath(path: String): Boolean {
+        val file = File(path)
+        val resolved = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
+        return resolved.startsWith("/storage/") || resolved.startsWith("/mnt/")
+    }
 
     /** Сколько записей полки лежит во внешнем хранилище (30.09.2026). Нужно,
      *  чтобы сказать вслух, сколько книг не видно, пока «Доступ ко всем файлам»
@@ -498,15 +507,27 @@ object BookStore {
      *  месте. Отдельный метод, а не remove + upsert: правила словаря за книгой
      *  забывать нельзя — книга-то никуда не ушла. */
     @Synchronized
-    fun changeUri(context: Context, fromUri: String, rec: BookRecord): Boolean {
+    @JvmOverloads
+    fun changeUri(context: Context, fromUri: String, rec: BookRecord, mergeExisting: Boolean = false): Boolean {
         val current = snapshot(context)
         val previous = current.byUri[fromUri] ?: return false
-        if (fromUri != rec.uri && rec.uri in current.byUri) return false
+        val existing = current.byUri[rec.uri]
+        if (fromUri != rec.uri && existing != null && !mergeExisting) return false
         val list = current.books
             .filterNot { it.uri == fromUri || it.uri == rec.uri }
             .toMutableList()
-        list.add(previous.copy(uri = rec.uri, name = rec.name))
-        return save(context, list)
+        val record = if (existing != null) betterForKeep(previous, existing) else previous
+        list.add(record.copy(uri = rec.uri, name = rec.name))
+        if (!save(context, list)) return false
+        if (fromUri != rec.uri) {
+            BookmarkStore.merge(context, mapOf(rec.uri to BookmarkStore.read(context, fromUri)))
+            QuoteStore.changeBookUri(context, fromUri, rec.uri)
+            val prefs = context.getSharedPreferences("reader", Context.MODE_PRIVATE)
+            if (prefs.getString(MainActivity.KEY_URI, null) == fromUri) {
+                prefs.edit { putString(MainActivity.KEY_URI, rec.uri) }
+            }
+        }
+        return true
     }
 
     /** Склейка дублей скачанных книг (msg1333/1336). Записи с одинаковым

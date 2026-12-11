@@ -4,12 +4,12 @@ plugins {
 
 android {
     namespace = "com.cuber.bookvoice"
-    compileSdk = 36
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "com.cuber.bookvoice"
         minSdk = 24
-        targetSdk = 36
+        targetSdk = 37
         // Ветка portyanka: сплошная прокрутка книги (портянка, msg4308).
         // Номер выше 0.4.26, чтобы в «О программе» было видно, какая сборка
         // стоит на телефоне. Соберём релизом — только по слову Сергея.
@@ -1420,14 +1420,7 @@ android {
 
     buildTypes {
         debug {
-            // 30.09.2026, сборка 213: включаем сжатие кода (R8) ИМЕННО У ОТЛАДОЧНОЙ
-            // сборки — её мы и отправляем Сержу, а release у нас не собирается.
-            // Приложение выросло с 17,5 до 21 МБ на переезде к ExoPlayer/Media3.
-            isMinifyEnabled = true
-            proguardFiles(
-                getDefaultProguardFile("proguard-android-optimize.txt"),
-                "proguard-rules.pro",
-            )
+            isMinifyEnabled = false
             // 08.12.2026: конфиг теперь может существовать и без env (см. выше),
             // поэтому решение берём из самого конфига, а не из переменной.
             signingConfigs.findByName("ciDebug")?.let { signingConfig = it }
@@ -1446,14 +1439,22 @@ android {
     }
 }
 
+val pdfPkix = configurations.create("pdfPkix") {
+    isCanBeConsumed = false
+    isTransitive = false
+}
+
+val pdfPkixJar = tasks.register<Jar>("pdfPkixJar") {
+    archiveBaseName.set("pdf-pkix")
+    from(pdfPkix.elements.map { zipTree(it.single().asFile) })
+    // PDFBox uses CMS and PKIX, not the EST certificate enrollment client.
+    // Keep that unused TLS implementation out of the application.
+    exclude("org/bouncycastle/est/**", "META-INF/*.SF", "META-INF/*.DSA", "META-INF/*.RSA")
+}
+
 dependencies {
-    // 30.09.2026: 4.12.0 → 5.4.0. Пятая линия умеет больше, но 5.5.0 требует
-    // compileSdk 37 (по aar-metadata у okhttp-android), поэтому взята последняя
-    // версия под наш 36 — 5.4.0.
-    implementation("com.squareup.okhttp3:okhttp:5.4.0")
-    // Ядро 1.19.x требует compileSdk 37 и AGP 9.1 (проверено по aar-metadata
-    // 30.09.2026), поэтому взята последняя версия под наш compileSdk 36 — 1.18.0.
-    implementation("androidx.core:core-ktx:1.18.0")
+    implementation("com.squareup.okhttp3:okhttp:5.5.1")
+    implementation("androidx.core:core-ktx:1.19.1")
     // enableEdgeToEdge для edge-to-edge (SDK 36): appcompat тянет activity 1.7.0,
     // где этой функции ещё нет — поднимаем до версии с ней.
     implementation("androidx.activity:activity:1.13.0")
@@ -1462,9 +1463,8 @@ dependencies {
     // 28.09.2026: вход в Google Диск. Google запрещает Android-приложениям
     // браузерный вход с возвратом по своей схеме, поэтому доступ спрашиваем
     // через их библиотеку для Android (см. GoogleAuthActivity).
-    // 30.09.2026: 21.3.0 → 21.6.0. Двадцать вторая версия сюда НЕ подходит: в ней
-    // старый вход в Google (GoogleSignInClient) удалён, нужен Credential Manager.
-    implementation("com.google.android.gms:play-services-auth:21.6.0")
+    // Google Диск уже использует AuthorizationClient.
+    implementation("com.google.android.gms:play-services-auth:22.0.0")
     // 30.09.2026 (сборка 220): androidx.media убрана совсем. Она держалась ради
     // двух вещей в медиа-уведомлении — MediaSessionCompat (мост к ключу сессии)
     // и androidx-стиля MediaStyle; и то и другое заменил сам Media3
@@ -1476,7 +1476,13 @@ dependencies {
     // customview), но зависимость эта явная — держим её в списке.
     implementation("androidx.customview:customview:1.2.0")
     // PDF: извлечение текстового слоя + дерево закладок (для PDF-инструкций).
-    implementation("com.tom-roush:pdfbox-android:2.0.27.0")
+    implementation("com.tom-roush:pdfbox-android:2.0.27.0") {
+        exclude(group = "org.bouncycastle", module = "bcpkix-jdk15to18")
+    }
+    val pdfCryptoVersion = "1.87"
+    add(pdfPkix.name, "org.bouncycastle:bcpkix-jdk15to18:$pdfCryptoVersion")
+    implementation("org.bouncycastle:bcutil-jdk15to18:$pdfCryptoVersion")
+    implementation(files(pdfPkixJar))
     // Media3 ExoPlayer: файлы фраз играет только он (см. FilePlayback). Прежний
     // путь на android.media.MediaPlayer снесён 30.09.2026 — в коде его нет.
     implementation("androidx.media3:media3-exoplayer:1.11.1")
