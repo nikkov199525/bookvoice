@@ -8,6 +8,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.exoplayer.ExoPlayer
 import java.io.File
 
@@ -96,6 +97,9 @@ class FilePlayback(private val ctx: Context) {
     /** Что играет сейчас и что уже отыграло — по этим числам считаем сигналы. */
     private var playingIndex = -1
     private var endedReported = false
+    private var startItemId: Long? = null
+    private var initialPositionMs = 0L
+    private val durationWindow = Timeline.Window()
 
     fun setListener(l: Listener?) {
         listener = l
@@ -106,6 +110,16 @@ class FilePlayback(private val ctx: Context) {
     val positionMs: Long get() = exo?.currentPosition ?: 0L
 
     val currentIndex: Int get() = exo?.currentMediaItemIndex ?: -1
+    internal val currentItemId: Long? get() = items.getOrNull(currentIndex)?.id
+    internal val playbackSpeed: Float get() = speedFactor
+
+    internal fun startPositionMs(item: Item): Long = if (item.id == startItemId) initialPositionMs else 0L
+
+    internal fun durationMs(index: Int): Long? {
+        val timeline = exo?.currentTimeline ?: return null
+        if (index !in 0 until timeline.windowCount) return null
+        return timeline.getWindow(index, durationWindow).durationMs.takeIf { it != C.TIME_UNSET }
+    }
 
     /** Сколько фраз сейчас в списке. */
     val size: Int get() = items.size
@@ -119,7 +133,10 @@ class FilePlayback(private val ctx: Context) {
         endedReported = false
         playingIndex = -1
         val p = player()
-        p.setMediaItems(mediaItems(items), startIndex.coerceIn(0, items.size - 1), startPositionMs)
+        val first = startIndex.coerceIn(0, items.lastIndex)
+        startItemId = items[first].id
+        initialPositionMs = startPositionMs
+        p.setMediaItems(mediaItems(items), first, startPositionMs)
         p.prepare()
         p.play()
         Diag.log(

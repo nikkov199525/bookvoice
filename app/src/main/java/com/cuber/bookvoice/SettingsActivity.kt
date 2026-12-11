@@ -1065,6 +1065,10 @@ class SettingsActivity(private val act: SettingsWindowActivity) {
         // msg2093: «Отступать назад при старте» — начать на N предложений раньше
         // места остановки, чтобы вспомнить, что было. Выключено по умолчанию.
         startRewindRow = addValueButton { pickStartRewind() }
+        addCheck(
+            R.string.replay_with_overlap_title, ReaderEngine.KEY_REPLAY_WITH_OVERLAP, false,
+            hintRes = R.string.replay_with_overlap_hint,
+        ) { ReaderEngine.updateReplayWithOverlap() }
         // 29.09.2026 (просьба Сержа): одно слово о структуре текста — «Абзац» и
         // «Разделитель». Стоит здесь, а не в «Переходах»: это про то, что
         // слышно, когда идёшь по книге.
