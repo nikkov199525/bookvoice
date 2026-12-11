@@ -1035,22 +1035,20 @@ class LibraryActivity(private val act: SectionActivity) {
                     downX = e.x
                     downY = e.y
                     multi = false
-                    velocityTracker?.recycle()
-                    velocityTracker = VelocityTracker.obtain().also { it.addMovement(e) }
+                    vt.clear()
+                    vt.addMovement(e)
                 }
                 MotionEvent.ACTION_MOVE,
                 MotionEvent.ACTION_POINTER_DOWN,
                 MotionEvent.ACTION_POINTER_UP -> {
                     if (e.pointerCount >= 2) multi = true
-                    velocityTracker?.addMovement(e)
+                    vt.addMovement(e)
                 }
                 MotionEvent.ACTION_UP -> {
-                    val tracker = velocityTracker ?: return@OnTouchListener false
-                    tracker.addMovement(e)
-                    tracker.computeCurrentVelocity(1000)
-                    val vx = tracker.xVelocity
-                    tracker.recycle()
-                    velocityTracker = null
+                    vt.addMovement(e)
+                    vt.computeCurrentVelocity(1000)
+                    val vx = vt.xVelocity
+                    vt.clear()
                     val dx = e.x - downX
                     val dy = e.y - downY
                     val horiz = abs(dx) > dp(SWIPE_MIN_DP / 2) && abs(dx) > abs(dy) && abs(vx) > 300
@@ -1078,10 +1076,7 @@ class LibraryActivity(private val act: SectionActivity) {
                         )
                     }
                 }
-                MotionEvent.ACTION_CANCEL -> {
-                    velocityTracker?.recycle()
-                    velocityTracker = null
-                }
+                MotionEvent.ACTION_CANCEL -> vt.clear()
                 else -> Unit
             }
             false
