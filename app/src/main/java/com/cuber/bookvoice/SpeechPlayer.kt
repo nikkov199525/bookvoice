@@ -913,6 +913,11 @@ class SpeechPlayer(context: Context) {
      *  точная, и повторять начало фразы незачем. */
     private var keptPositionMs = 0L
 
+    @Volatile private var playbackHistory: PlaybackHistory? = null
+    private var pausedReplay: PlaybackHistory.Resume? = null
+    private var directReplay: PlaybackHistory.Resume? = null
+    internal var shortBookPhrasePos = -1L
+
     /** Последние сыгранные фразы: их звук НЕ стирается сразу, как было раньше, а
      *  ждёт в этом кэше (07.10.2026, просьба Сержа «давай сделаем только второе» —
      *  кэш двух-трёх последних фраз; мысль взята у MyTTS, где сыгранный звук
@@ -1756,6 +1761,7 @@ class SpeechPlayer(context: Context) {
                     if (end > (directHeardTo[id] ?: 0)) directHeardTo[id] = end
                     if (pending[id]?.kind != Pending.Kind.DIRECT) return
                     val now = SystemClock.elapsedRealtime()
+                    if (playbackHistory != null) main.post { playbackHistory?.directRange(id, now, start) }
                     val prevAt = directRangeAt.put(id, now)
                     val prevChunk = directRangeChunk.put(
                         id, (start.toLong() shl 32) or (end.toLong() and 0xffffffffL)
@@ -2476,6 +2482,12 @@ class SpeechPlayer(context: Context) {
 
     /** Остановить озвучку: тишина сразу, onDone не вызывается. */
     fun stop() {
+        discardReplay()
+        stopPlayback()
+    }
+
+    private fun stopPlayback() {
+        directReplay = null
         currentText = null
         awaitingPlayText = null
         // Проба голоса кончилась (или её оборвали) — запас впрок снова обычный
@@ -3354,9 +3366,11 @@ class SpeechPlayer(context: Context) {
 
     /** Запомнить замер темпа по закончившейся прямой фразе. */
     private fun noteSpokenRate(id: Long, chars: Int) {
+        val now = SystemClock.elapsedRealtime()
+        playbackHistory?.directEnded(id, now)
         val from = directStartedAt.remove(id) ?: return
         val heardTo = directHeardTo.remove(id)
-        val sec = (SystemClock.elapsedRealtime() - from) / 1000f
+        val sec = (now - from) / 1000f
         if (sec < 0.5f || chars < 8) return
         val rate = chars / sec
         if (rate !in 2f..120f) return
@@ -3928,7 +3942,7 @@ class SpeechPlayer(context: Context) {
         }
         // Куски, которые ещё не звучали: их тоже надо перечитать вместе с головой.
         val curRest = if (curPos >= 0 && curPos == currentPos) {
-            currentRest.drop(curPart.coerceAtLeast(0))
+            currentRest.drop((curPart - currentPart).coerceAtLeast(0))
         } else {
             emptyList()
         }
@@ -3996,6 +4010,12 @@ class SpeechPlayer(context: Context) {
         // (см. [noteSpokenRate]): у сетевого голоса он втрое медленнее нашей
         // константы, и от него зависят сроки ожидания.
         val startedAt = SystemClock.elapsedRealtime()
+        if (p.pos >= 0 && !previewOnly && !p.cancelled) {
+            val replay = directReplay?.takeIf { it.fragment.pos == p.pos && it.fragment.part == p.part }
+            val original = replay?.fragment ?: bookFragment(p.pos, p.part, p.text)
+            playbackHistory?.directStarted(original, real, startedAt, replay?.textOffset ?: 0)
+            directReplay = null
+        }
         directStartedAt[real] = startedAt
         // Движок заговорил — значит он отвечает: счётчик молчащих фраз обнуляем
         // (см. [noteSilentPhrase]).
@@ -6191,12 +6211,19 @@ class SpeechPlayer(context: Context) {
                 playingPart = p.part
                 playingKey = p.key
                 exoSyncSpeed(p)
+                if (p.pos >= 0 && !previewOnly) {
+                    playbackHistory?.fileStarted(
+                        bookFragment(p.pos, p.part, p.text), item.id, SystemClock.elapsedRealtime(),
+                        filePlayer.startPositionMs(item), filePlayer.playbackSpeed,
+                    )
+                }
             }
             // Фраза новая — позиция у неё своя: сторож взводим заново.
             armExoPositionWatch()
         }
 
         override fun onPhraseEnd(index: Int, item: FilePlayback.Item) {
+            playbackHistory?.fileEnded(item.id, filePlayer.durationMs(index), SystemClock.elapsedRealtime())
             if (exoAhead > 0) exoAhead--
             // Звук этой фразы ищем в зеркале ДО того, как оно сдвинется: из него
             // берём скорость, роль и позицию для кэша сыгранных (07.10.2026).
@@ -6318,6 +6345,7 @@ class SpeechPlayer(context: Context) {
      *  осиротеет и будет удалён — он тоже прежним голосом. Текущий звук не
      *  трогаем: его перечитает читалка ([ReaderEngine] restartAfterSwitch). */
     fun dropPrepared() {
+        discardReplay()
         awaitingPlayText = null
         awaitingPart = -1
         prewarmOnly = false
@@ -6603,6 +6631,7 @@ class SpeechPlayer(context: Context) {
 
     /** Полностью обнулить состояние пайплайна (без остановки TTS). */
     private fun resetPipeline() {
+        discardReplay()
         forgetAllSynthWatches()
         directWatchToken++
         awaitingPlayText = null
@@ -6815,12 +6844,16 @@ class SpeechPlayer(context: Context) {
         val text = playingText
         val file = playingFile
         val rate = playingRate
+        val part = playingPart
         // У ExoPlayer позиция точная — запоминаем её, чтобы продолжение пошло с
         // середины фразы, а не с её начала.
         val pos = runCatching { filePlayer.positionMs }.getOrDefault(0L)
-        stop()
+        pausedReplay = if (!previewOnly) playbackHistory?.pause(
+            SystemClock.elapsedRealtime(), filePlayer.currentItemId, pos,
+        ) else null
+        stopPlayback()
         if (text != null && file != null && file.exists() && rate == rateFor(roleOfFile(file))) {
-            keptPhrase = Prepared(text, file, rate, roleOfFile(file), pos = playingPos)
+            keptPhrase = Prepared(text, file, rate, roleOfFile(file), pos = playingPos, part = part)
             keptPositionMs = pos
             Diag.log(
                 appContext, "sound",
@@ -6829,6 +6862,56 @@ class SpeechPlayer(context: Context) {
         } else {
             file?.delete() // продолжать не с чего — файл не копим
         }
+    }
+
+    internal fun setReplayWithOverlap(enabled: Boolean) {
+        if (enabled == (playbackHistory != null)) return
+        discardReplay()
+        playbackHistory = if (enabled) PlaybackHistory() else null
+    }
+
+    internal fun takePausedReplay(): PlaybackHistory.Resume? {
+        val replay = pausedReplay ?: return null
+        discardReplay()
+        return replay
+    }
+
+    internal fun discardReplay() {
+        playbackHistory?.clear()
+        pausedReplay = null
+        directReplay = null
+    }
+
+    internal fun discardReplayForNavigation() {
+        discardReplay()
+        keptPhrase?.file?.delete()
+        keptPhrase = null
+    }
+
+    private fun bookFragment(pos: Long, part: Int, text: String) =
+        PlaybackHistory.Fragment(pos, part, text, shortBookPhrasePos == pos)
+
+    internal fun speakFromReplay(resume: PlaybackHistory.Resume, rest: List<String>) {
+        val (pos, part, text) = resume.fragment
+        lastAskedPos = pos
+        lastAskedPart = part - 1
+        setParts(pos, part + 1 + rest.size)
+        var spokenText = text
+        if (resume.filePositionMs != null && !directMode) {
+            keptPhrase = takeKeptPhrase(text, pos, part) ?: takePlayed(text, pos, part)
+            keptPositionMs = resume.filePositionMs
+        } else if (directMode && resume.textOffset > 0) {
+            val stripped = Roles.stripped(text)
+            val offset = (resume.textOffset until stripped.length).firstOrNull { !stripped[it].isWhitespace() }
+            if (offset != null) {
+                val mark = Roles.markRange(text)
+                val prefix = if (mark == null) "" else text.substring(0, mark.last + 1) + " "
+                spokenText = prefix + stripped.substring(offset)
+                directReplay = resume.copy(textOffset = offset)
+            }
+        }
+        Diag.log(appContext, "sound", "продолжаю с запасом: ${Units.label(pos, part)}")
+        speak(spokenText, pos, userAsked = false, rest = rest)
     }
 
     /** Взять фразу, сохранённую паузой. Пригодилась — отдаём файл, играть его
@@ -6871,7 +6954,8 @@ class SpeechPlayer(context: Context) {
         }
         playedCache.removeAll { it.file.name == f.name }
         playedCache.addLast(Prepared(text, f, rate, role, pos = pos, part = part))
-        while (playedCache.size > PLAYED_CACHE_MAX) {
+        val cacheLimit = maxOf(PLAYED_CACHE_MAX, playbackHistory?.completedCount ?: 0)
+        while (playedCache.size > cacheLimit) {
             runCatching { playedCache.removeFirst().file.delete() }
         }
     }
@@ -6919,6 +7003,7 @@ class SpeechPlayer(context: Context) {
      *  не трогаем: он уже звучит. Фразу в работе ([awaitingPlayText]) тоже не
      *  снимаем — её судьбу решит [synthFinished] по скорости самого файла. */
     private fun dropStaleRate() {
+        discardReplay()
         prewarmOnly = false
         clearPrefetch()
         // 29.09.2026 (журнал 18:02, «покрутил всё»): в новом пути заготовки уезжают

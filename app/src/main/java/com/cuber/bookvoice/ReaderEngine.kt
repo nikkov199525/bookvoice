@@ -96,6 +96,8 @@ internal object ReaderEngine {
     private val main = Handler(Looper.getMainLooper())
 
     private val prefs get() = ctx.getSharedPreferences("reader", Context.MODE_PRIVATE)
+    internal const val KEY_REPLAY_WITH_OVERLAP = "replay_with_overlap"
+    private val replayWithOverlap get() = prefs.getBoolean(KEY_REPLAY_WITH_OVERLAP, false)
     private val audioManager get() = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
     /** Плеер озвучки — живёт в движке, не в окне. */
@@ -105,6 +107,10 @@ internal object ReaderEngine {
     // ---------------- Состояние чтения ----------------
 
     var book: BookDocument? = null
+        set(value) {
+            if (field !== value) player?.discardReplay()
+            field = value
+        }
     var chapterIdx = 0
     var sentenceIdx = 0
     /** Флаг чтения. Сетка 08.12.2026: смена флага ведёт ещё и хронометраж дня
@@ -295,6 +301,7 @@ internal object ReaderEngine {
     private var haveAudioFocus = false
     private var focusRetried = false
     private var audioFocusReq: android.media.AudioFocusRequest? = null
+    private var focusPausesWhenDucked = false
 
     /** Чтение было прервано тем, что заиграл ДРУГОЙ плеер (а не остановлено
      *  пользователем). Когда тот плеер замолчит и фокус вернётся к нам —
@@ -338,8 +345,9 @@ internal object ReaderEngine {
                 if (playing) pausePlayback(keepFocus = true, byFocusLoss = true)
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> main.post {
+                if (!playing && replayWithOverlap) return@post
                 if (playing) lastTransientPauseAt = SystemClock.elapsedRealtime()
-                pausePlayback(keepFocus = true)
+                pausePlayback(keepFocus = true, byFocusLoss = replayWithOverlap && !phoneHasFocus())
             }
             AudioManager.AUDIOFOCUS_GAIN -> main.post {
                 haveAudioFocus = true
@@ -348,12 +356,22 @@ internal object ReaderEngine {
                 // чтобы было включено и всё»).
                 if (pausedByFocusLoss && book != null && !playing) {
                     pausedByFocusLoss = false
+                    if (replayWithOverlap && (phoneHasFocus() || cardDroppedByUser)) return@post
                     Diag.log(ctx, "focus", "возврат фокуса — продолжаю чтение сам")
                     requestStart()
                 }
             }
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {}
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> main.post {
+                if (replayWithOverlap && playing) {
+                    pausePlayback(keepFocus = true, byFocusLoss = !phoneHasFocus())
+                }
+            }
         }
+    }
+
+    private fun phoneHasFocus(): Boolean = inCall || when (audioManager.mode) {
+        AudioManager.MODE_RINGTONE, AudioManager.MODE_IN_CALL, AudioManager.MODE_IN_COMMUNICATION -> true
+        else -> false
     }
 
     /** #99: наушники отключились (звук ушёл бы в динамик) — ставим чтение на
@@ -559,7 +577,7 @@ internal object ReaderEngine {
 
         override fun onMediaPause() {
             main.post {
-                if (playing) {
+                if (playing || (replayWithOverlap && pausedByFocusLoss)) {
                     // Пользовательская пауза — фокус держим, чтобы следующий
                     // магик-тап снова попал к нам.
                     pausePlayback(keepFocus = true)
@@ -1395,6 +1413,8 @@ internal object ReaderEngine {
         // msg2093: откат применяем в момент реального начала речи — если движок
         // ещё не готов, старт откладывается и откат применится при повторе.
         applyStartRewindIfPending()
+        p.setReplayWithOverlap(replayWithOverlap)
+        val replay = if (!preview && !playing && userAsked) restoreReplayPoint(p) else null
         // Пользователь запускает чтение явно — прерванность чужим плеером
         // больше не актуальна, сами не «оживём» не вовремя.
         pausedByFocusLoss = false
@@ -1443,8 +1463,34 @@ internal object ReaderEngine {
         // обновлять; на ходу путь не меняем — это обрыв звука (см.
         // [SpeechPlayer.applyForceMode]).
         p.applyForceMode()
-        speakCurrent(userAsked)
+        speakCurrent(userAsked, replay)
         pushPlayState()
+    }
+
+    private data class ReplayStart(val resume: PlaybackHistory.Resume, val fragments: List<String>)
+
+    private fun restoreReplayPoint(p: SpeechPlayer): ReplayStart? {
+        val replay = p.takePausedReplay() ?: return null
+        val (pos, part, text, shortFirst) = replay.fragment
+        val ch = (pos / 1_000_000L).toInt()
+        val s = (pos % 1_000_000L).toInt()
+        if (book?.chapters?.getOrNull(ch)?.sentences?.getOrNull(s) == null) return null
+        val span = if (shortFirst) 1 else spanAt(ch, s)
+        val original = voicedFragments(ch, s, span)
+        val fragments = when {
+            original.getOrNull(part) == text -> original
+            shortFirst -> splitFirstAtComma(original).takeIf { it.getOrNull(part) == text } ?: return null
+            else -> return null
+        }
+
+        // Переслушанный отрывок не должен откатывать сохранённое место.
+        if (ch < chapterIdx || (ch == chapterIdx && s < sentenceIdx)) rewindFloor = guardedPlace()
+        val changedChapter = ch != chapterIdx
+        chapterIdx = ch
+        sentenceIdx = s
+        shortFirstPhrase = shortFirst
+        if (changedChapter) host?.onChapterLoaded()
+        return ReplayStart(replay, fragments)
     }
 
     /** Счётчики реплик по главе — в журнал, один раз на главу (26.09.2026).
@@ -1514,7 +1560,7 @@ internal object ReaderEngine {
     private fun titleLike(s: String): String =
         s.lowercase(java.util.Locale.ROOT).replace(Regex("[^\\p{L}\\p{N}]+"), " ").trim()
 
-    private fun speakCurrent(userAsked: Boolean = true) {
+    private fun speakCurrent(userAsked: Boolean = true, replay: ReplayStart? = null) {
         // 05.10.2026: первую фразу после ручного перехода (прыжка) читаем КОРОТКИМ
         // куском — одним предложением (флаг ставит [goTo]). Склейка берёт до
         // четырёх предложений и до 220 знаков, а движок пишет примерно 15 мс на
@@ -1537,7 +1583,7 @@ internal object ReaderEngine {
         // первый шаг обязан совпасть с этой фразой (иначе очередь заготовок
         // уезжает вперёд, и текст повторяется — журнал 21:03).
         spokenUnits = span
-        var frags = voicedFragments(chapterIdx, sentenceIdx, spokenUnits)
+        var frags = replay?.fragments ?: voicedFragments(chapterIdx, sentenceIdx, spokenUnits)
         // msg4426: фраза из одних знаков (в книге «‹…›» — маркер пропуска) — для
         // движка пустой звук: он отдаёт файл в 44 байта, а мы всё равно тратим
         // цикл плеера и слышим паузу в четверть секунды. Пропускаем такие
@@ -1579,7 +1625,7 @@ internal object ReaderEngine {
         // [FIRST_CUT_MS], режем её по первой подходящей запятой: голова звучит
         // почти сразу, а хвост движок пишет, пока она играет (его заказывает
         // [SpeechPlayer.prefetchRest] — как второй кусок реплики).
-        frags = cutFirstForStart(frags)
+        if (replay == null) frags = cutFirstForStart(frags)
         // 30.09.2026: в журнал — ДЛЯ КАКОГО предложения собрана фраза и с чего она
         // начинается. Без этой строки не разобрать жалобу «фраза прозвучала дважды»
         // и «похожие фразы не в том порядке»: у плеера видно имя файла и текст, а к
@@ -1590,7 +1636,7 @@ internal object ReaderEngine {
                 (if (spokenUnits > 1) "…${sentenceIdx + spokenUnits - 1}" else "") +
                 " «${frags.joinToString(" / ") { it.replace(Regex("\\s+"), " ").take(40) }}»"
         )
-        pendingFragments = frags.drop(1)
+        pendingFragments = frags.drop((replay?.resume?.fragment?.part ?: 0) + 1)
         fragmentPos = chapterIdx * 1_000_000L + sentenceIdx
         // Укороченная фраза — эта (см. [shortPhrasePos]).
         shortPhrasePos = if (firstPhraseShort) fragmentPos else -1L
@@ -1601,7 +1647,11 @@ internal object ReaderEngine {
         // иначе хвост фразы оказывается позади следующей фразы, и когда чтение
         // попросит его, читалка гасит очередь движка (`tts.stop()`) посреди уже
         // начавшейся чужой речи — на слух «фраза обрывается и начинается заново».
-        player?.speak(frags.first(), fragmentPos, userAsked, pendingFragments)
+        player?.let { p ->
+            p.shortBookPhrasePos = shortPhrasePos
+            if (replay != null) p.speakFromReplay(replay.resume, pendingFragments)
+            else p.speak(frags.first(), fragmentPos, userAsked, pendingFragments)
+        }
         // 05.10.2026: остальные куски (реплики после слов автора) заказываем
         // сразу, а не когда первый кусок доиграет — иначе реплика синтезируется
         // поздно и встаёт в конец очереди (за уже заготовленными следующими
@@ -1647,20 +1697,26 @@ internal object ReaderEngine {
         if (!firstPhraseShort) return frags
         val head = frags.firstOrNull() ?: return frags
         val p = player ?: return frags
-        if (p.estimateSynthMs(head) <= FIRST_CUT_MS) return frags
+        val estimatedMs = p.estimateSynthMs(head)
+        if (estimatedMs <= FIRST_CUT_MS) return frags
+        val split = splitFirstAtComma(frags)
+        if (split === frags) return frags
+        Diag.log(
+            ctx, "sound",
+            "быстрый старт: первая фраза разрезана по запятой (по замеру движка $estimatedMs мс) — " +
+                "«${FilePlayback.brief(split[0])}» / «${FilePlayback.brief(split[1])}»",
+        )
+        return split
+    }
+
+    private fun splitFirstAtComma(frags: List<String>): List<String> {
+        val head = frags.firstOrNull() ?: return frags
         val at = commaForStart(head) ?: return frags
         val cut = head.substring(0, at + 1).trim()
         val tail = head.substring(at + 1).trim()
         if (cut.isEmpty() || tail.isEmpty()) return frags
         val mark = roleMarkOf(head)
         val tailText = if (mark.isNullOrEmpty()) tail else "$mark $tail"
-        Diag.log(
-            ctx, "sound",
-            "быстрый старт: первая фраза разрезана по запятой (по замеру движка " +
-                "${p.estimateSynthMs(head)} мс) — " +
-                "«${cut.replace(Regex("\\s+"), " ").take(40)}» / " +
-                "«${tailText.replace(Regex("\\s+"), " ").take(40)}»"
-        )
         return listOf(cut, tailText) + frags.drop(1)
     }
 
@@ -2451,7 +2507,14 @@ internal object ReaderEngine {
             hintText = null
             Diag.log(ctx, "session", "пауза прервала подсказку гарнитуры — признак снят")
         }
-        if (!playing) return
+        if (!playing) {
+            if (replayWithOverlap && !byFocusLoss && !byFaceDown) {
+                pausedByFocusLoss = false
+                wasReadingAtCallStart = false
+                lastTransientPauseAt = 0L
+            }
+            return
+        }
         Diag.log(
             ctx, "activity",
             "пауза: " + when {
@@ -3168,8 +3231,17 @@ internal object ReaderEngine {
 
     // ---------------- Аудиофокус ----------------
 
+    internal fun updateReplayWithOverlap() {
+        player?.setReplayWithOverlap(replayWithOverlap)
+        if (playing && haveAudioFocus) requestAudioFocus()
+    }
+
     private fun requestAudioFocus() {
-        if (haveAudioFocus) return
+        val pauseWhenDucked = replayWithOverlap
+        if (haveAudioFocus) {
+            if (Build.VERSION.SDK_INT < 26 || focusPausesWhenDucked == pauseWhenDucked) return
+            dropAudioFocus()
+        }
         val r: Int
         if (Build.VERSION.SDK_INT >= 26) {
             val attrs = android.media.AudioAttributes.Builder()
@@ -3179,9 +3251,10 @@ internal object ReaderEngine {
             val req = android.media.AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                 .setAudioAttributes(attrs)
                 .setOnAudioFocusChangeListener(audioFocusListener, main)
-                .setWillPauseWhenDucked(false)
+                .setWillPauseWhenDucked(pauseWhenDucked)
                 .build()
             audioFocusReq = req
+            focusPausesWhenDucked = pauseWhenDucked
             r = audioManager.requestAudioFocus(req)
         } else {
             @Suppress("DEPRECATION")
@@ -3625,6 +3698,10 @@ internal object ReaderEngine {
                     val now = SystemClock.elapsedRealtime()
                     wasReadingAtCallStart = playing ||
                         (lastTransientPauseAt != 0L && now - lastTransientPauseAt < 3000)
+                    if (replayWithOverlap) {
+                        if (playing) pausePlayback(keepFocus = true, byFocusLoss = true)
+                        pausedByFocusLoss = false
+                    }
                     Diag.log(ctx, "call", "звонок начался (читало=$wasReadingAtCallStart)")
                 }
             }
@@ -3652,6 +3729,7 @@ internal object ReaderEngine {
             else -> 5
         }
         if (n > 0) rewindSentences(n)
+        else if (replayWithOverlap) player?.discardReplay()
         host?.onAnnounce(ctx.getString(R.string.after_call_continue_announce))
         requestStart()
     }
@@ -3745,6 +3823,10 @@ internal object ReaderEngine {
         if (openingWindow && chClamped == 0 && sClamped == 0) {
             Diag.log(ctx, "activity", "переход к началу в момент открытия — игнорирую (авто-сброс)")
             return
+        }
+        if (replayWithOverlap) {
+            player?.discardReplayForNavigation()
+            pausedByFocusLoss = false
         }
         val wasPlaying = playing
         // Переход — это тоже «взялся за книгу»: несказанное «книга прочитана»
