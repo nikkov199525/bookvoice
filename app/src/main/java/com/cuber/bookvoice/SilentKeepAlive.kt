@@ -1,6 +1,5 @@
 package com.cuber.bookvoice
 
-import android.app.Application
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFormat
@@ -73,9 +72,8 @@ object SilentKeepAlive {
     /** Уровень из настроек: 1..5 (см. [LEVELS]). Читаем сами prefs — экран настроек
      *  пишет туда же, а движку об этой настройке знать незачем. */
     private fun level(c: Context): Int = runCatching {
-        c.getSharedPreferences("reader", Context.MODE_PRIVATE)
-            .getInt(MainActivity.KEY_SILENT_LEVEL, MainActivity.SILENT_LEVEL_DEFAULT)
-    }.getOrDefault(MainActivity.SILENT_LEVEL_DEFAULT).coerceIn(1, LEVELS.size)
+        ReadingPowerPrefs.silentLevel(c)
+    }.getOrDefault(ReadingPowerPrefs.SILENT_LEVEL_DEFAULT).coerceIn(1, LEVELS.size)
 
     /** Запустить тихий поток. Повторный вызов безвреден.
      *
@@ -84,7 +82,6 @@ object SilentKeepAlive {
      *  нет» не отличить отказ трека от засыпания гарнитуры. */
     fun start(c: Context) {
         if (track != null) return
-        appCtx = c.applicationContext as? Application
         val lvl = level(c)
         val amp = LEVELS[lvl - 1]
         val res = runCatching { build(amp) }
@@ -94,6 +91,7 @@ object SilentKeepAlive {
             return
         }
         track = t
+        appCtx = c.applicationContext
         Diag.log(c, "power", "тихий поток включён (уровень $lvl, амплитуда $amp): звуковой канал не засыпает")
     }
 
@@ -112,12 +110,13 @@ object SilentKeepAlive {
         main.removeCallbacks(nudgeTask)
         nudgePending = false
         nudges = 0
+        appCtx = null
         val t = track ?: return
         track = null
         runCatching {
             if (t.playState != AudioTrack.PLAYSTATE_STOPPED) t.stop()
-            t.release()
         }
+        runCatching { t.release() }
         Diag.log(c, "power", "тихий поток выключен")
     }
 
@@ -153,7 +152,7 @@ object SilentKeepAlive {
     @Volatile private var voiceHold = false
 
     /** Контекст для строк журнала: подновления идут по таймеру, без аргументов. */
-    private var appCtx: Application? = null
+    private var appCtx: Context? = null
 
     private var nudgePending = false
     private var nudges = 0
@@ -166,9 +165,8 @@ object SilentKeepAlive {
      *  (в файловом звук играет наш плеер, там ничего не нужно). */
     fun directPhraseStarted(c: Context) {
         voiceHold = true
-        appCtx = c.applicationContext as? Application
         if (track == null) start(c)
-        scheduleNudge()
+        if (track != null) scheduleNudge()
     }
 
     /** Чтение встало: занимать тракт больше не для чего. */
@@ -238,9 +236,16 @@ object SilentKeepAlive {
             .setTransferMode(AudioTrack.MODE_STATIC)
             .build()
 
-        t.write(buf, 0, buf.size)
-        t.setLoopPoints(0, buf.size, -1) // бесконечная петля
-        t.play()
+        try {
+            val written = t.write(buf, 0, buf.size)
+            check(written == buf.size) { "AudioTrack.write: $written из ${buf.size}" }
+            val loop = t.setLoopPoints(0, buf.size, -1)
+            check(loop == AudioTrack.SUCCESS) { "AudioTrack.setLoopPoints: $loop" }
+            t.play()
+        } catch (e: Exception) {
+            runCatching { t.release() }
+            throw e
+        }
         return t
     }
 }

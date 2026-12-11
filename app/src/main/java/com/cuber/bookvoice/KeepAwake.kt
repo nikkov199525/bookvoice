@@ -48,8 +48,13 @@ object KeepAwake {
     private const val WAKE_LOCK_TIMEOUT_MS = 3 * BEAT_MS
     private val main = Handler(Looper.getMainLooper())
     private var beats = 0
+    private var renewWhile: (() -> Boolean)? = null
     private val beat = object : Runnable {
         override fun run() {
+            if (renewWhile?.invoke() != true) {
+                release()
+                return
+            }
             val c = appCtx ?: return
             val activeLock = lock ?: return
             runCatching { activeLock.acquire(WAKE_LOCK_TIMEOUT_MS) }
@@ -62,7 +67,8 @@ object KeepAwake {
 
     /** Взять блокировку — зовётся на каждом старте чтения. Повторные вызовы
      *  безвредны: держим одну и ту же блокировку. */
-    fun acquire(c: Application) {
+    fun acquire(c: Application, renewWhile: () -> Boolean) {
+        this.renewWhile = renewWhile
         // msg5895 (#85): сторож разблокировки встаёт ровно на время чтения —
         // тот же интервал, что и у блокировки (как тихий поток ниже).
         ScreenOnPause.start(c)
@@ -103,6 +109,7 @@ object KeepAwake {
 
     /** Отпустить — пауза, конец книги, закрытие читалки. */
     fun release() {
+        renewWhile = null
         main.removeCallbacks(beat)
         // #85: чтение встало — сторож разблокировки тоже (даже если блокировку
         // процессора уже отпустили раньше: чтение и есть его условие).

@@ -1756,35 +1756,8 @@ class SpeechPlayer(context: Context) {
                     utteranceId: String?, start: Int, end: Int, frame: Int,
                 ) {
                     val id = utteranceId?.toLongOrNull() ?: return
-                    if (end > (directHeardTo[id] ?: 0)) directHeardTo[id] = end
-                    if (pending[id]?.kind != Pending.Kind.DIRECT) return
                     val now = SystemClock.elapsedRealtime()
-                    if (playbackHistory != null) main.post { playbackHistory?.directRange(id, now, start) }
-                    val prevAt = directRangeAt.put(id, now)
-                    val prevChunk = directRangeChunk.put(
-                        id, (start.toLong() shl 32) or (end.toLong() and 0xffffffffL)
-                    )
-                    val text = pending[id]?.text ?: return
-                    if (prevAt == null) {
-                        val from = directStartedAt[id]
-                        if (from != null) {
-                            Diag.log(
-                                appContext, "tts",
-                                "звук пошёл через ${now - from} мс после «начал речь» " +
-                                    "(фраза ${text.length} знаков)"
-                            )
-                        }
-                        return
-                    }
-                    if (now - prevAt < RANGE_PAUSE_MS) return
-                    val ps = (prevChunk!! shr 32).toInt()
-                    val pe = prevChunk.toInt()
-                    Diag.log(
-                        appContext, "tts",
-                        "внутри фразы перерыв ${"%.1f".format((now - prevAt) / 1000f)} с: " +
-                            "говорил знаки $ps…$pe, дальше с $start…$end; " +
-                            "фраза ${text.length} знаков «${text.take(50)}»"
-                    )
+                    main.post { recordDirectRange(id, start, end, now) }
                 }
             })
             // msg3550: список голосов движок отдаёт не в момент init, а позже —
@@ -2481,7 +2454,7 @@ class SpeechPlayer(context: Context) {
         stopPlayback()
     }
 
-    private fun stopPlayback() {
+    private fun stopPlayback(keepFile: File? = null) {
         directReplay = null
         currentText = null
         awaitingPlayText = null
@@ -2498,6 +2471,7 @@ class SpeechPlayer(context: Context) {
         // 08.10.2026: засечки заказов прямой речи и счётчик «отчитался без звука»
         // начинаем заново — пауза обрывает проход (см. [directAskedAt]).
         directAskedAt.clear()
+        clearDirectTiming()
         ackSilentInRow = 0
         // Ожидание репликового движка снимаем: пауза и прыжок — новая вводная,
         // срок ожидания считаем заново (27.09.2026).
@@ -2532,7 +2506,7 @@ class SpeechPlayer(context: Context) {
         // после паузы или прыжка она бы считала время стоянки (см. [noteFirstPrep]).
         firstPrepFromMs = 0L
         clearPrefetch()
-        releaseMedia()
+        releaseMedia(keepFile)
         // Останавливаем и сам движок: иначе запасное прямое произнесение
         // (fallbackDirect) пауза не прерывает — фраза «дочитывалась» до конца,
         // а следующая глава накладывалась на её хвост.
@@ -3359,12 +3333,49 @@ class SpeechPlayer(context: Context) {
         return base.coerceIn(2f, 80f)
     }
 
+    private fun recordDirectRange(id: Long, start: Int, end: Int, now: Long) {
+        val current = pending[id]?.takeIf { it.kind == Pending.Kind.DIRECT && !it.cancelled } ?: return
+        if (end > (directHeardTo[id] ?: 0)) directHeardTo[id] = end
+        playbackHistory?.directRange(id, now, start)
+        val previousAt = directRangeAt.put(id, now)
+        val previousChunk = directRangeChunk.put(id, (start.toLong() shl 32) or (end.toLong() and 0xffffffffL))
+        if (previousAt == null || previousChunk == null) {
+            directStartedAt[id]?.let { from ->
+                Diag.log(appContext, "tts", "звук пошёл через ${now - from} мс после «начал речь» (фраза ${current.text.length} знаков)")
+            }
+        } else if (now - previousAt >= RANGE_PAUSE_MS) {
+            val from = (previousChunk shr 32).toInt()
+            val to = previousChunk.toInt()
+            Diag.log(
+                appContext, "tts",
+                "внутри фразы перерыв ${"%.1f".format((now - previousAt) / 1000f)} с: " +
+                    "говорил знаки $from…$to, дальше с $start…$end; «${current.text.take(50)}»",
+            )
+        }
+    }
+
+    private fun clearDirectTiming(id: Long) {
+        directStartedAt.remove(id)
+        directHeardTo.remove(id)
+        directRangeAt.remove(id)
+        directRangeChunk.remove(id)
+    }
+
+    private fun clearDirectTiming() {
+        directStartedAt.clear()
+        directHeardTo.clear()
+        directRangeAt.clear()
+        directRangeChunk.clear()
+    }
+
     /** Запомнить замер темпа по закончившейся прямой фразе. */
     private fun noteSpokenRate(id: Long, chars: Int) {
         val now = SystemClock.elapsedRealtime()
         playbackHistory?.directEnded(id, now)
-        val from = directStartedAt.remove(id) ?: return
-        val heardTo = directHeardTo.remove(id)
+        val from = directStartedAt[id]
+        val heardTo = directHeardTo[id]
+        clearDirectTiming(id)
+        if (from == null) return
         val sec = (now - from) / 1000f
         if (sec < 0.5f || chars < 8) return
         val rate = chars / sec
@@ -4732,6 +4743,7 @@ class SpeechPlayer(context: Context) {
 
     /** Синтез с [id] сорвался — разбираемся, был ли это запрошенный текст. */
     private fun synthFailed(id: Long, errorCode: Int) {
+        clearDirectTiming(id)
         directWatchToken++
         val p = pending.remove(id) ?: return
         p.file?.delete()
@@ -6482,8 +6494,10 @@ class SpeechPlayer(context: Context) {
     }
 
     /** Отменить текущее проигрывание. onDone НЕ вызывается. */
-    private fun releaseMedia() {
+    private fun releaseMedia(keepFile: File? = null) {
         dropSoundWatch() // чтение встало — сторож «звука нет» больше не нужен
+        val active = playingFile
+        val queued = exoPending.map { it.file }
         playingText = null
         playingFile = null
         // У ExoPlayer отпускаем его список целиком.
@@ -6494,6 +6508,8 @@ class SpeechPlayer(context: Context) {
         exoPending.clear()
         dropExoPositionWatch()
         runCatching { filePlayer.stop() }
+        for (file in queued) if (file != keepFile) file.delete()
+        if (active != keepFile) active?.delete()
     }
 
     /** Пока играет текущее — спросить читалку, какие фразы будут следующими, и
@@ -6627,6 +6643,7 @@ class SpeechPlayer(context: Context) {
     /** Полностью обнулить состояние пайплайна (без остановки TTS). */
     private fun resetPipeline() {
         discardReplay()
+        clearDirectTiming()
         forgetAllSynthWatches()
         directWatchToken++
         awaitingPlayText = null
@@ -6846,7 +6863,7 @@ class SpeechPlayer(context: Context) {
         pausedReplay = if (!previewOnly) playbackHistory?.pause(
             SystemClock.elapsedRealtime(), filePlayer.currentItemId, pos,
         ) else null
-        stopPlayback()
+        stopPlayback(file)
         if (text != null && file != null && file.exists() && rate == rateFor(roleOfFile(file))) {
             keptPhrase = Prepared(text, file, rate, roleOfFile(file), pos = playingPos, part = part)
             keptPositionMs = pos
@@ -7018,7 +7035,9 @@ class SpeechPlayer(context: Context) {
     }
 
     fun shutdown() {
+        if (closed) return
         closed = true
+        engineGen++
         onDone = null
         onNeedNext = null
         onNeedAfter = null
@@ -7026,6 +7045,7 @@ class SpeechPlayer(context: Context) {
         // каталога: вдруг каталог уцелеет (чужой экземпляр, отказ диска).
         clearPlayedCache()
         stop()
+        filePlayer.release()
         Diag.log(appContext, "tts", "закрываю плеер: ${replyCountersLine()}")
         dropReplyEngine()
         // 30.09.2026: усилитель прямого звука — отпускаем вместе с плеером.

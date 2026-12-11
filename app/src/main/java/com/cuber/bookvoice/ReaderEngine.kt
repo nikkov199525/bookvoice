@@ -324,6 +324,10 @@ internal object ReaderEngine {
     var pausedByFaceDown = false
         private set
 
+    internal fun clearFaceDownPause() {
+        pausedByFaceDown = false
+    }
+
     /** Телефон перевернули экраном вверх. Продолжаем, только если паузу ставили
      *  мы и только если таймер сна сейчас не ждёт жест: там переворот его. */
     fun resumeIfPausedByFaceDown() {
@@ -481,6 +485,7 @@ internal object ReaderEngine {
         pausedByFocusLoss = false
         dropAudioFocus()
         playing = false
+        clearFaceDownPause()
         KeepAwake.release() // #19: читалка закрылась — блокировку снимаем
         cancelSleepTimer()
         MediaSessionService.stop(ctx)
@@ -1443,7 +1448,7 @@ internal object ReaderEngine {
         // лежащий экраном вниз, не заснул между фразами (лог тестера: сторож
         // сработал через 42 с вместо 15 — таймеры не шли, процесс спал).
         // Отпускаем на паузе/конце книги/закрытии читалки, иначе батарея.
-        KeepAwake.acquire(ctx)
+        KeepAwake.acquire(ctx) { playing }
         ensureMediaService()
         // 0.4.77: состояние публикуем СРАЗУ, до речи. Раньше оно публиковалось
         // только в самом конце функции, и если [speakCurrent] выходил раньше
@@ -2315,8 +2320,8 @@ internal object ReaderEngine {
         // Чтение к этому моменту уже отпустило фокус и процессор (stopAtEnd),
         // поэтому берём их на время фразы — и отпускаем, когда она доиграет.
         requestAudioFocus()
-        KeepAwake.acquire(ctx)
         endAnnounceSpeaking = true
+        KeepAwake.acquire(ctx) { endAnnounceSpeaking }
         Diag.log(ctx, "activity", "говорю «${ctx.getString(R.string.book_finished)}»")
         p.speak(ctx.getString(R.string.book_finished))
     }
@@ -2514,6 +2519,10 @@ internal object ReaderEngine {
             hintSpeaking = false
             hintText = null
             Diag.log(ctx, "session", "пауза прервала подсказку гарнитуры — признак снят")
+        }
+        if (!byFaceDown && pausedByFaceDown) {
+            clearFaceDownPause()
+            FaceDownPause.sync()
         }
         if (!playing) {
             if (replayWithOverlap && !byFocusLoss && !byFaceDown) {
